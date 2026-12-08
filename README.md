@@ -1,12 +1,40 @@
 # Mapmaker
 
-A desktop tool for drawing maps of fictional worlds in ink on parchment.
+A desktop app for drawing maps of fictional worlds by hand, in ink on parchment. Sketch a coastline, add rivers, mountains, cities and countries, then export the map as a large image for your novel, game or world-building notes.
+
+![A map of an imaginary island with three countries, mountains, a forest, roads and towns, in an ornate border with a title and a compass rose](docs/example-map.jpg)
+
+## Features
+
+- **Draw the land:** coasts, lakes, rivers, forests, mountains and hills. Your lines become hand-drawn ink strokes.
+- **Fill the world:** cities, towns, castles, ruins, temples and towers, joined by roads and trails. Bridges appear where roads cross rivers.
+- **Divide it into countries:** their colors and borders stop at the shore by themselves.
+- **Name everything:** labels curve along any line you draw.
+- **Finish the map:** three styles of border, a title on a scroll and a compass rose.
+- **Change your mind:** everything can be moved, reshaped, locked and undone, and every object can have notes.
+- **Export it:** PNG images 8000 pixels wide or tall.
+
+## Getting started
+
+Mapmaker is written in Rust, and there is no ready-made download yet. It has only been tried on Windows.
+
+1. Install [Rust](https://www.rust-lang.org/tools/install).
+2. Download this repository, and open a terminal in its folder.
+3. Start Mapmaker. The first time takes a few minutes.
 
 ```
 cargo run --release -p mapmaker
 ```
 
-## Drawing
+To start with an example map instead of an empty one:
+
+```
+cargo run --release -p mapmaker -- --demo
+```
+
+## How to use it
+
+### Drawing
 
 Choose a tool, then drag to draw or click to add a place. Areas close by themselves when you let go.
 
@@ -37,7 +65,7 @@ A map can have one border; drawing again moves it. Everything outside it is hidd
 
 After adding a place, label, title or country, type its name. Press Enter or click the map when you are done.
 
-## Changing objects
+### Changing objects
 
 With the Select tool, click an object to select it. Then:
 
@@ -58,11 +86,11 @@ To keep an object from being moved, reshaped or deleted by mistake, select it an
 
 Escape abandons what you are drawing or moving, or else deselects. Undo with Ctrl+Z and redo with Ctrl+Y or Ctrl+Shift+Z.
 
-## Moving around
+### Moving around
 
 Turn the mouse wheel to zoom. To pan, drag with the middle mouse button, hold Space and drag, or use the Select tool and drag anywhere except on the selected object.
 
-## Files
+### Files
 
 | To | Do this |
 |---|---|
@@ -75,7 +103,17 @@ Turn the mouse wheel to zoom. To pan, drag with the middle mouse button, hold Sp
 
 Maps are saved as `.mapmaker` files. A `*` in the window title means that there are unsaved changes.
 
-## Options for testing
+## Development
+
+| Folder | Contents |
+|---|---|
+| [crates/map-core](crates/map-core) | Maps, editing and files, without any user interface |
+| [crates/mapmaker](crates/mapmaker) | The app: its window, drawing on the GPU and exporting |
+| [openspec](openspec) | What the app should do, and the plans behind each feature, in [OpenSpec](https://github.com/Fission-AI/OpenSpec) format |
+
+The window uses [egui](https://github.com/emilk/egui), and maps are drawn with [wgpu](https://wgpu.rs). Run the tests, which need a GPU, with `cargo test`.
+
+Options for testing go after `--`:
 
 | Option | Effect |
 |---|---|
@@ -83,4 +121,6 @@ Maps are saved as `.mapmaker` files. A `*` in the window title means that there 
 | `--objects <count>` | Start with a map of many objects |
 | `--check <folder>` | Navigate and edit for about 30 seconds, then save frame times and images to the folder and close |
 
-Labels use IM Fell English Italic, under the [SIL Open Font License](crates/map-core/assets/OFL.txt).
+## Credits
+
+Lettering uses IM Fell English Italic, under the [SIL Open Font License](crates/map-core/assets/OFL.txt).
