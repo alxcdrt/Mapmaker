@@ -4,7 +4,8 @@
 
 use crate::Point;
 use crate::document::{
-    CountryColor, Document, Kind, LABEL_SIZES, Object, ObjectId, RoadStyle, Shape, Style,
+    BorderStyle, COMPASS_SIZES, CountryColor, Document, Kind, LABEL_SIZES, Object, ObjectId,
+    RoadStyle, SMALLEST_BORDER, Shape, Style,
 };
 use crate::geometry::{contains, distance, distance_to_line, nearest_segment, simplify};
 use std::sync::Arc;
@@ -20,20 +21,31 @@ const SMALLEST_DRAWING: f32 = 8.0;
 /// How far a drawing may be from the drawn line, in screen pixels.
 const DRAWING_TOLERANCE: f32 = 3.0;
 
-/// Size of new labels, in screen pixels.
+/// Sizes of new objects, in screen pixels.
 const NEW_LABEL_SIZE: f32 = 36.0;
+const NEW_TITLE_SIZE: f32 = 44.0;
+const NEW_COMPASS_SIZE: f32 = 200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
     Draw(Kind),
     Place(Style),
+    Compass,
+    Title,
+}
+
+impl Tool {
+    /// Whether a click adds an object.
+    pub fn is_for_clicking(self) -> bool {
+        matches!(self, Tool::Place(_) | Tool::Compass | Tool::Title)
+    }
 }
 
 enum Gesture {
     None,
     Drawing(Vec<Point>),
-    /// Adding a place here.
+    /// Adding a place or ornament here.
     Placing(Point),
     MovingPoint(usize),
     /// From a place on the object, given relative to its anchor.
@@ -119,7 +131,7 @@ impl Editor {
         self.document.commit();
         match self.tool {
             Tool::Draw(_) => self.gesture = Gesture::Drawing(vec![p]),
-            Tool::Place(_) => self.gesture = Gesture::Placing(p),
+            Tool::Place(_) | Tool::Compass | Tool::Title => self.gesture = Gesture::Placing(p),
             Tool::Select => return self.grab(p, scale),
         }
         true
@@ -156,6 +168,12 @@ impl Editor {
 
     /// Continues a drag.
     pub fn drag(&mut self, p: Point, scale: f32) {
+        if let (Tool::Draw(Kind::Border), Gesture::Drawing(points)) = (self.tool, &mut self.gesture)
+        {
+            let a = points[0];
+            *points = vec![a, [p[0], a[1]], p, [a[0], p[1]], a];
+            return;
+        }
         let mut object = self.selected().map(|o| o.as_ref().clone());
         match (&mut self.gesture, &mut object) {
             (Gesture::Drawing(points), _) => {
@@ -179,9 +197,7 @@ impl Editor {
                     *name_offset = [p[0] - grabbed[0], p[1] - grabbed[1]];
                 }
             }
-            (Gesture::MovingPoint(index), Some(object)) => {
-                object.points[*index] = object.from_map(p)
-            }
+            (Gesture::MovingPoint(index), Some(object)) => object.move_handle(*index, p),
             (Gesture::MovingObject(grabbed), Some(object)) => {
                 object.anchor = [p[0] - grabbed[0], p[1] - grabbed[1]];
             }
@@ -196,27 +212,60 @@ impl Editor {
     pub fn release(&mut self, scale: f32) {
         match std::mem::replace(&mut self.gesture, Gesture::None) {
             Gesture::Drawing(points) => self.finish_drawing(&points, scale),
-            Gesture::Placing(p) => self.add_place(p),
+            Gesture::Placing(p) => self.add_at(p, scale),
             _ => {}
         }
         self.document.commit();
     }
 
-    fn add_place(&mut self, p: Point) {
-        let Tool::Place(style) = self.tool else {
+    fn add_at(&mut self, p: Point, scale: f32) {
+        let size = |pixels: f32, sizes: std::ops::RangeInclusive<f32>| {
+            (pixels / scale).clamp(*sizes.start(), *sizes.end())
+        };
+        let shape = match self.tool {
+            Tool::Place(style) => Shape::Place {
+                style,
+                name: String::new(),
+                name_offset: style.default_name_offset(),
+            },
+            Tool::Compass => Shape::Compass {
+                size: size(NEW_COMPASS_SIZE, COMPASS_SIZES),
+            },
+            Tool::Title => Shape::Title {
+                text: "New map".to_owned(),
+                size: size(NEW_TITLE_SIZE, LABEL_SIZES),
+            },
+            Tool::Select | Tool::Draw(_) => return,
+        };
+        self.naming = self.tool != Tool::Compass;
+        self.selection = Some(self.document.add(shape, &[p], 1.0));
+    }
+
+    /// Draws the map's border, or moves the one it has.
+    fn frame(&mut self, a: Point, b: Point) {
+        if (0..2).any(|k| (a[k] - b[k]).abs() < SMALLEST_BORDER) {
             return;
-        };
-        let place = Shape::Place {
-            style,
-            name: String::new(),
-            name_offset: style.default_name_offset(),
-        };
-        self.selection = Some(self.document.add(place, &[p], 1.0));
-        self.naming = true;
+        }
+        if let Some(border) = self.document.border() {
+            let mut border = border.as_ref().clone();
+            border.set_corners(a, b);
+            self.selection = Some(border.id);
+            self.document.replace(border);
+        } else {
+            let style = BorderStyle::Ornate;
+            let border = Shape::Border { style };
+            self.selection = Some(self.document.add(border, &[a, b], 1.0));
+        }
     }
 
     fn finish_drawing(&mut self, drawn: &[Point], scale: f32) {
         let Tool::Draw(kind) = self.tool else { return };
+        if kind == Kind::Border {
+            if let [a, _, b, ..] = *drawn {
+                self.frame(a, b);
+            }
+            return;
+        }
         let extent = |k: usize| {
             let (min, max) = drawn.iter().fold((f32::MAX, f32::MIN), |(min, max), p| {
                 (min.min(p[k]), max.max(p[k]))
@@ -260,7 +309,7 @@ impl Editor {
                 self.naming = true;
                 return;
             }
-            Kind::Place => return,
+            Kind::Place | Kind::Border | Kind::Compass | Kind::Title => return,
         };
         self.selection = Some(self.document.add(shape, &points, fineness));
     }
@@ -277,6 +326,21 @@ impl Editor {
         {
             return;
         }
+        if let Some(border) = self.document.border() {
+            if is_on(border, p, scale) {
+                let id = border.id;
+                self.select(Some(id));
+                return;
+            }
+            if !border
+                .border_box()
+                .is_some_and(|area| is_in_box(area, p, 0.0))
+            {
+                self.select(None);
+                return;
+            }
+        }
+        let title = self.first_on(Kind::Title, p, scale);
         let text = self.document.objects().iter().rev();
         let text = text.filter(|o| is_on_text(o, p, scale)).map(|o| o.id);
         let symbols = self.document.objects().iter().rev();
@@ -285,7 +349,10 @@ impl Editor {
         let symbol = symbols
             .rev()
             .max_by(|a, b| a.anchor[1].total_cmp(&b.anchor[1]));
-        let in_front = { text }.next().or(symbol.map(|o| o.id));
+        let in_front = title
+            .or_else(|| { text }.next())
+            .or(symbol.map(|o| o.id))
+            .or_else(|| self.first_on(Kind::Compass, p, scale));
         if in_front.is_some() {
             self.select(in_front);
             return;
@@ -361,6 +428,7 @@ impl Editor {
             return;
         };
         if self.tool != Tool::Select
+            || object.kind() == Kind::Border
             || !is_on_line(object, p, scale)
             || point_at(object, p, scale).is_some()
         {
@@ -489,6 +557,14 @@ impl Editor {
         }
     }
 
+    pub fn set_border_style(&mut self, style: BorderStyle) {
+        if self.selected().is_some_and(|o| o.kind() == Kind::Border) {
+            self.finish_change();
+            self.set_shape(Shape::Border { style });
+            self.finish_change();
+        }
+    }
+
     /// Whether another country may have some of the selected country's land.
     pub fn can_bring_to_front(&self) -> bool {
         let front = self.of_kind(Kind::Country).next();
@@ -541,13 +617,11 @@ impl Editor {
 }
 
 fn point_at(object: &Object, p: Point, scale: f32) -> Option<usize> {
-    if object.kind() == Kind::Place {
-        return None;
-    }
-    let near = |q: &Point| distance(object.to_map(*q), p) * scale;
-    (0..object.points.len())
-        .filter(|&i| near(&object.points[i]) <= POINT_REACH)
-        .min_by(|&a, &b| near(&object.points[a]).total_cmp(&near(&object.points[b])))
+    let handles = object.handles();
+    let near = |i: usize| distance(handles[i], p) * scale;
+    (0..handles.len())
+        .filter(|&i| near(i) <= POINT_REACH)
+        .min_by(|&a, &b| near(a).total_cmp(&near(b)))
 }
 
 fn is_on_letters(object: &Object, p: Point, reach: f32) -> bool {
@@ -581,9 +655,23 @@ fn is_on_text(object: &Object, p: Point, scale: f32) -> bool {
     is_on_letters(object, p, gap + TEXT_REACH / scale)
 }
 
-fn may_be_near(object: &Object, p: Point, reach: f32) -> bool {
-    let [min, max] = object.bounds();
+fn is_in_box([min, max]: [Point; 2], p: Point, reach: f32) -> bool {
     (0..2).all(|k| p[k] >= min[k] - reach && p[k] <= max[k] + reach)
+}
+
+/// Whether `p` is on a border, rather than inside or outside it.
+fn is_on_border(border: &Object, p: Point, scale: f32) -> bool {
+    let reach = LINE_REACH / scale;
+    border
+        .border_box()
+        .is_some_and(|area| !is_in_box(area, p, -reach))
+        && border
+            .border_outside()
+            .is_some_and(|area| is_in_box(area, p, 0.0))
+}
+
+fn may_be_near(object: &Object, p: Point, reach: f32) -> bool {
+    is_in_box(object.bounds(), p, reach)
 }
 
 /// Whether `p` is inside an area's outline.
@@ -592,19 +680,27 @@ fn is_inside(object: &Object, p: Point) -> bool {
 }
 
 fn is_on_line(object: &Object, p: Point, scale: f32) -> bool {
+    if object.kind() == Kind::Border {
+        return is_on_border(object, p, scale);
+    }
     let reach = LINE_REACH / scale;
-    object.kind() != Kind::Place
+    !object.kind().is_point()
         && may_be_near(object, p, reach)
         && distance_to_line(&object.line(), object.kind().is_area(), p) <= reach
 }
 
-/// Whether `p` is on an area, a line or a place's symbol.
+/// Whether `p` is on an area, a line, a symbol or a border.
 fn is_on(object: &Object, p: Point, scale: f32) -> bool {
-    let reach = LINE_REACH / scale;
-    if let Some([min, max]) = object.symbol_box() {
-        let reach = TEXT_REACH / scale;
-        return (0..2).all(|k| p[k] >= min[k] - reach && p[k] <= max[k] + reach);
+    if let Shape::Compass { size } = object.shape {
+        return distance(object.anchor, p) <= size / 2.0;
     }
+    if let Some(symbol) = object.symbol_box() {
+        return is_in_box(symbol, p, TEXT_REACH / scale);
+    }
+    if object.kind() == Kind::Border {
+        return is_on_border(object, p, scale);
+    }
+    let reach = LINE_REACH / scale;
     if !may_be_near(object, p, reach) {
         return false;
     }
@@ -904,6 +1000,7 @@ mod tests {
             Shape::Place { name, .. } => *name = new.to_owned(),
             Shape::Label { text, .. } => *text = new.to_owned(),
             Shape::Country { name, .. } => *name = new.to_owned(),
+            Shape::Title { text, .. } => *text = new.to_owned(),
             _ => panic!("not something with a name"),
         }
         editor.set_shape(shape);
@@ -1532,5 +1629,209 @@ mod tests {
         editor.bring_to_front();
         assert!(!editor.can_bring_to_front());
         assert_eq!(pick(&mut editor, [300.0, 300.0]), None, "it has no land");
+    }
+
+    fn drag_by(editor: &mut Editor, from: Point, by: Point) {
+        assert!(editor.press(from, 1.0));
+        for k in 1..=10 {
+            let t = k as f32 / 10.0;
+            editor.drag([from[0] + by[0] * t, from[1] + by[1] * t], 1.0);
+        }
+        editor.release(1.0);
+    }
+
+    /// Draws a border from (100, 100) to (900, 700).
+    fn framed(map: Document) -> Editor {
+        let mut editor = Editor::new(map);
+        editor.set_tool(Tool::Draw(Kind::Border));
+        drag_by(&mut editor, [900.0, 100.0], [-800.0, 600.0]);
+        editor.set_tool(Tool::Select);
+        editor
+    }
+
+    fn area(editor: &Editor) -> [Point; 2] {
+        editor.document().border().unwrap().border_box().unwrap()
+    }
+
+    #[test]
+    fn borders_are_drawn() {
+        let mut editor = framed(Document::default());
+        assert_eq!(area(&editor), [[100.0, 100.0], [900.0, 700.0]]);
+        assert_eq!(editor.selected().unwrap().kind(), Kind::Border);
+        editor.set_border_style(BorderStyle::Lines);
+        editor.set_notes("Frame".to_owned());
+        editor.finish_change();
+        let first = editor.selected().unwrap().clone();
+
+        // Drawing again moves it.
+        editor.select(None);
+        editor.set_tool(Tool::Draw(Kind::Border));
+        drag_by(&mut editor, [0.0, 0.0], [400.0, 300.0]);
+        assert_eq!(area(&editor), [[0.0, 0.0], [400.0, 300.0]]);
+        let second = editor.selected().unwrap();
+        assert_eq!(
+            (second.id, &second.shape, &second.notes),
+            (first.id, &first.shape, &first.notes)
+        );
+        assert_eq!(kinds(&editor), [Kind::Border]);
+        editor.undo();
+        assert_eq!(editor.document().border(), Some(&first));
+
+        // Too small, cancelled or not dragged at all.
+        drag_by(&mut editor, [0.0, 0.0], [190.0, 900.0]);
+        editor.press([0.0, 0.0], 1.0);
+        editor.release(1.0);
+        editor.press([0.0, 0.0], 1.0);
+        editor.drag([500.0, 400.0], 1.0);
+        assert_eq!(editor.drawing().unwrap().len(), 5);
+        editor.cancel();
+        editor.release(1.0);
+        assert_eq!(editor.document().border(), Some(&first));
+    }
+
+    #[test]
+    fn borders_can_be_resized() {
+        let mut editor = framed(mainland());
+        let before = editor.document().objects().to_vec();
+        let handles = editor.selected().unwrap().handles();
+        assert_eq!(handles.len(), 8);
+        for p in handles {
+            drag_by(&mut editor, p, [30.0, 20.0]);
+            // Sides at the handle have moved.
+            let moved =
+                |v: f32, side: f32, k: usize| side + if v == side { [30.0, 20.0][k] } else { 0.0 };
+            let expected = [
+                [moved(p[0], 100.0, 0), moved(p[1], 100.0, 1)],
+                [moved(p[0], 900.0, 0), moved(p[1], 700.0, 1)],
+            ];
+            assert_eq!(area(&editor), expected, "{p:?}");
+            assert_eq!(editor.document().objects()[0], before[0]);
+            editor.undo();
+            assert_eq!(editor.document().objects(), before);
+        }
+        // Neither side can pass the other.
+        drag_by(&mut editor, [100.0, 100.0], [2000.0, 2000.0]);
+        assert_eq!(area(&editor), [[700.0, 500.0], [900.0, 700.0]]);
+        editor.undo();
+        drag_by(&mut editor, [900.0, 400.0], [-2000.0, 0.0]);
+        assert_eq!(area(&editor), [[100.0, 100.0], [300.0, 700.0]]);
+    }
+
+    #[test]
+    fn borders_can_be_moved_and_changed() {
+        let mut editor = framed(mainland());
+        let before = editor.document().objects().to_vec();
+        let changes: [fn(&mut Editor); 3] = [
+            |e| drag_by(e, [300.0, 80.0], [50.0, -40.0]),
+            |e| e.set_border_style(BorderStyle::Scale),
+            |e| e.delete_selected(),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            change(&mut editor);
+            assert_ne!(editor.document().objects(), before, "{i}");
+            if i == 0 {
+                assert_eq!(area(&editor), [[150.0, 60.0], [950.0, 660.0]]);
+            }
+            editor.undo();
+            assert_eq!(editor.document().objects(), before, "{i}");
+            editor.select(Some(before[1].id));
+        }
+        // It stays a rectangle.
+        editor.double_click([300.0, 100.0], 1.0);
+        editor.right_click([100.0, 100.0], 1.0);
+        assert_eq!(editor.document().objects(), before);
+        // Dragging inside it pans.
+        assert!(!editor.press([500.0, 400.0], 1.0));
+    }
+
+    #[test]
+    fn only_what_is_inside_the_border_is_selected() {
+        let mut editor = framed(mainland());
+        let objects = editor.document().objects();
+        let (land, border) = (objects[0].id, objects[1].id);
+        for (p, expected) in [
+            ([500.0, 400.0], Some(land)),
+            ([110.0, 400.0], Some(land)),
+            ([103.0, 400.0], Some(border)),
+            ([80.0, 400.0], Some(border)),
+            ([920.0, 720.0], Some(border)),
+            ([30.0, 400.0], None),
+            ([500.0, 900.0], None),
+        ] {
+            assert_eq!(pick(&mut editor, p), expected, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn ornaments_are_added_and_changed() {
+        let mut editor = Editor::default();
+        for (tool, kind) in [(Tool::Compass, Kind::Compass), (Tool::Title, Kind::Title)] {
+            editor.set_tool(tool);
+            editor.press([300.0, 300.0], 1.0);
+            editor.drag([400.0, 350.0], 1.0);
+            editor.release(1.0);
+            editor.set_tool(Tool::Select);
+            let new = editor.selected().unwrap().clone();
+            assert_eq!((new.kind(), new.anchor), (kind, [400.0, 350.0]));
+            assert_eq!(editor.take_naming(), kind == Kind::Title);
+
+            drag_by(&mut editor, [410.0, 355.0], [100.0, 100.0]);
+            assert_eq!(editor.selected().unwrap().anchor, [500.0, 450.0]);
+            editor.undo();
+            for larger in [90.0, 120.0] {
+                let mut shape = editor.selected().unwrap().shape.clone();
+                if let Shape::Compass { size } | Shape::Title { size, .. } = &mut shape {
+                    *size = larger;
+                }
+                editor.set_shape(shape);
+            }
+            editor.finish_change();
+            assert_ne!(editor.selected(), Some(&new));
+            editor.undo();
+            assert_eq!(editor.selected(), Some(&new));
+            if kind == Kind::Title {
+                for text in ["", "O", "Oz"] {
+                    rename(&mut editor, text);
+                }
+                editor.finish_change();
+                assert_eq!(editor.selected().unwrap().lettering().len(), 2);
+                editor.undo();
+                assert_eq!(editor.selected(), Some(&new));
+            }
+            // Its only point cannot be changed.
+            editor.double_click([400.0, 350.0], 1.0);
+            editor.right_click([400.0, 350.0], 1.0);
+            assert_eq!(editor.selected(), Some(&new));
+            editor.delete_selected();
+            assert!(kinds(&editor).is_empty());
+        }
+    }
+
+    #[test]
+    fn ornaments_are_selected_in_order() {
+        let mut map = mainland();
+        let compass = map.add(Shape::Compass { size: 300.0 }, &[[300.0, 300.0]], 1.0);
+        let title = Shape::Title {
+            text: String::new(),
+            size: 60.0,
+        };
+        let title = map.add(title, &[[700.0, 700.0]], 1.0);
+        let land = map.objects()[0].id;
+        let mut editor = Editor::new(map);
+        let town = named(&mut editor, Style::Town, [300.0, 300.0], "");
+        let hidden = named(&mut editor, Style::Town, [700.0, 710.0], "");
+        let name = label(&mut editor, [200.0, 400.0], [400.0, 400.0]);
+        let letter = letter(&editor, name);
+        for (p, expected) in [
+            ([220.0, 250.0], compass),
+            // A corner of its box.
+            ([160.0, 160.0], land),
+            ([300.0, 290.0], town),
+            (letter, name),
+            ([700.0, 700.0], title),
+        ] {
+            assert_eq!(pick(&mut editor, p), Some(expected), "{p:?}");
+        }
+        assert_ne!(pick(&mut editor, [700.0, 700.0]), Some(hidden));
     }
 }

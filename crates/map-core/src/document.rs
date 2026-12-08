@@ -34,6 +34,9 @@ pub enum Kind {
     Mountains,
     Hills,
     Country,
+    Border,
+    Compass,
+    Title,
 }
 
 impl Kind {
@@ -49,12 +52,21 @@ impl Kind {
             Kind::Mountains => "Mountains",
             Kind::Hills => "Hills",
             Kind::Country => "Country",
+            Kind::Border => "Border",
+            Kind::Compass => "Compass Rose",
+            Kind::Title => "Title",
         }
     }
 
     /// Whether the points form an outline rather than a line.
     pub fn is_area(self) -> bool {
-        matches!(self, Kind::Land | Kind::Lake | Kind::Country) || self.spacing().is_some()
+        matches!(self, Kind::Land | Kind::Lake | Kind::Country | Kind::Border)
+            || self.spacing().is_some()
+    }
+
+    /// Whether the only point is a position.
+    pub fn is_point(self) -> bool {
+        matches!(self, Kind::Place | Kind::Compass | Kind::Title)
     }
 
     /// Distance between the symbols that fill areas of this kind.
@@ -71,8 +83,8 @@ impl Kind {
         match self {
             Kind::Land | Kind::Lake | Kind::Forest | Kind::Mountains | Kind::Hills => 3,
             Kind::Country => 3,
-            Kind::River | Kind::Label | Kind::Road => 2,
-            Kind::Place => 1,
+            Kind::River | Kind::Label | Kind::Road | Kind::Border => 2,
+            Kind::Place | Kind::Compass | Kind::Title => 1,
         }
     }
 
@@ -84,7 +96,7 @@ impl Kind {
             Kind::River => 0.45,
             Kind::Road => 0.25,
             Kind::Country => 0.4,
-            Kind::Forest | Kind::Label | Kind::Place | Kind::Mountains | Kind::Hills => 0.0,
+            _ => 0.0,
         }
     }
 }
@@ -122,6 +134,58 @@ pub enum Shape {
         size: f32,
         color: CountryColor,
     },
+    /// Two opposite corners of what it surrounds. A map has at most one.
+    Border {
+        style: BorderStyle,
+    },
+    /// A single point.
+    Compass {
+        size: f32,
+    },
+    /// A single point, in the middle.
+    Title {
+        text: String,
+        size: f32,
+    },
+}
+
+/// Width of a border, outside what it surrounds.
+pub const BORDER_WIDTH: f32 = 50.0;
+/// Shortest side of what a border surrounds.
+pub const SMALLEST_BORDER: f32 = 200.0;
+/// Which sides each of a border's handles moves: -1 is left or top, and 1 is
+/// right or bottom. Corners come first.
+const BORDER_HANDLES: [[i8; 2]; 8] = [
+    [-1, -1],
+    [1, -1],
+    [1, 1],
+    [-1, 1],
+    [0, -1],
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+];
+/// Sizes of compass roses, in map units.
+pub const COMPASS_SIZES: std::ops::RangeInclusive<f32> = 80.0..=600.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BorderStyle {
+    Lines,
+    Scale,
+    Ornate,
+}
+
+impl BorderStyle {
+    pub const ALL: [BorderStyle; 3] = [BorderStyle::Lines, BorderStyle::Scale, BorderStyle::Ornate];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BorderStyle::Lines => "Lines",
+            BorderStyle::Scale => "Scale",
+            BorderStyle::Ornate => "Ornate",
+        }
+    }
 }
 
 /// Sizes of labels and countries' names, in map units.
@@ -299,6 +363,9 @@ impl Object {
             Shape::Mountains => Kind::Mountains,
             Shape::Hills => Kind::Hills,
             Shape::Country { .. } => Kind::Country,
+            Shape::Border { .. } => Kind::Border,
+            Shape::Compass { .. } => Kind::Compass,
+            Shape::Title { .. } => Kind::Title,
         }
     }
 
@@ -317,6 +384,9 @@ impl Object {
 
     /// The object's line or outline as drawn, in map positions.
     pub fn line(&self) -> Vec<Point> {
+        if let Some([min, max]) = self.border_box() {
+            return vec![min, [max[0], min[1]], max, [min[0], max[1]]];
+        }
         if self.points.len() < 2 {
             return self.map_points();
         }
@@ -355,15 +425,97 @@ impl Object {
         matches!(&self.shape, Shape::Label { text, .. } if text.trim().is_empty())
     }
 
-    /// A box around a place's symbol, in map positions.
+    /// What a border surrounds, in map positions.
+    pub fn border_box(&self) -> Option<[Point; 2]> {
+        let (Kind::Border, [a, b]) = (self.kind(), &self.points[..]) else {
+            return None;
+        };
+        let (a, b) = (self.to_map(*a), self.to_map(*b));
+        Some([
+            [a[0].min(b[0]), a[1].min(b[1])],
+            [a[0].max(b[0]), a[1].max(b[1])],
+        ])
+    }
+
+    /// Where a border lies, with its width.
+    pub fn border_outside(&self) -> Option<[Point; 2]> {
+        let [min, max] = self.border_box()?;
+        Some([min.map(|v| v - BORDER_WIDTH), max.map(|v| v + BORDER_WIDTH)])
+    }
+
+    /// Positions on the map that change the object's shape when dragged.
+    pub fn handles(&self) -> Vec<Point> {
+        if let Some([min, max]) = self.border_box() {
+            let middle: Point = std::array::from_fn(|k| (min[k] + max[k]) / 2.0);
+            let at = |side: i8, k: usize| match side {
+                -1 => min[k],
+                1 => max[k],
+                _ => middle[k],
+            };
+            return BORDER_HANDLES.map(|[x, y]| [at(x, 0), at(y, 1)]).to_vec();
+        }
+        if self.kind().is_point() {
+            return Vec::new();
+        }
+        self.map_points()
+    }
+
+    /// Moves one of the handles.
+    pub fn move_handle(&mut self, index: usize, p: Point) {
+        let Some([mut min, mut max]) = self.border_box() else {
+            self.points[index] = self.from_map(p);
+            return;
+        };
+        for k in 0..2 {
+            match BORDER_HANDLES[index][k] {
+                -1 => min[k] = p[k].min(max[k] - SMALLEST_BORDER),
+                1 => max[k] = p[k].max(min[k] + SMALLEST_BORDER),
+                _ => {}
+            }
+        }
+        self.set_corners(min, max);
+    }
+
+    /// Replaces the two points of a border.
+    pub(crate) fn set_corners(&mut self, a: Point, b: Point) {
+        self.anchor = a;
+        self.points = vec![[0.0; 2], self.from_map(b)];
+    }
+
+    /// The part of a title's scroll that its text is on, in map positions.
+    pub fn title_panel(&self) -> Option<[Point; 2]> {
+        let Shape::Title { size, .. } = self.shape else {
+            return None;
+        };
+        let [x, y] = self.anchor;
+        let mut half = size * 0.5;
+        for glyph in self.lettering() {
+            let left = glyph.origin[0];
+            half = half.max(x - left).max(left + glyph.advance - x);
+        }
+        half += size * 0.4;
+        let height = size * 0.75;
+        Some([[x - half, y - height], [x + half, y + height]])
+    }
+
+    /// A box around the symbol of a place or an ornament, in map positions.
     pub fn symbol_box(&self) -> Option<[Point; 2]> {
         match self.shape {
             Shape::Place { style, .. } => Some(style.symbol_box().map(|p| self.to_map(p))),
+            Shape::Compass { size } => {
+                let half = size / 2.0;
+                Some([[-half; 2], [half; 2]].map(|p| self.to_map(p)))
+            }
+            Shape::Title { size, .. } => self.title_panel().map(|[min, max]| {
+                // With the rolled up ends.
+                let more = size * 0.34;
+                [min.map(|v| v - more), max.map(|v| v + more)]
+            }),
             _ => None,
         }
     }
 
-    /// The letters of a label or of the name of a place or country.
+    /// The letters of a label or title, or of the name of a place or country.
     pub fn lettering(&self) -> Vec<PlacedGlyph> {
         match &self.shape {
             Shape::Label {
@@ -385,6 +537,10 @@ impl Object {
                 // Text is centered on its path and continues past it.
                 let [x, y] = self.to_map(*name_offset);
                 label::layout(name, &[[x - 1.0, y], [x + 1.0, y]], *size, size * 0.3)
+            }
+            Shape::Title { text, size } => {
+                let [x, y] = [self.anchor[0], self.anchor[1] + size * 0.24];
+                label::layout(text, &[[x - 1.0, y], [x + 1.0, y]], *size, size * 0.06)
             }
             _ => Vec::new(),
         }
@@ -527,6 +683,11 @@ impl Document {
             color,
         };
         self.add(shape, points, fineness)
+    }
+
+    /// The map's border.
+    pub fn border(&self) -> Option<&Arc<Object>> {
+        self.objects().iter().find(|o| o.kind() == Kind::Border)
     }
 
     /// Puts an object after all others.
@@ -884,6 +1045,18 @@ impl Document {
             }
             map.replace(country);
         }
+        let style = BorderStyle::Scale;
+        map.add(
+            Shape::Border { style },
+            &[[60.0, 60.0], [1940.0, 1340.0]],
+            1.0,
+        );
+        map.add(Shape::Compass { size: 250.0 }, &[[1745.0, 1150.0]], 1.0);
+        let title = Shape::Title {
+            text: "The Realm of Eldermere".to_owned(),
+            size: 56.0,
+        };
+        map.add(title, &[[430.0, 155.0]], 1.0);
         map.mark_saved();
         map.undo.clear();
         map
@@ -898,7 +1071,8 @@ impl Document {
         map.add(Shape::Land, &first.map_points(), 1.6);
         let columns = (count as f32 * 1.4).sqrt().ceil().max(1.0) as usize;
         let cell = MAP_SIZE[0] / columns as f32;
-        for i in 1..count {
+        let extras = if count > 3 { 3 } else { 0 };
+        for i in 1..count - extras.min(count) {
             // Roads and mountains share the cells of forests.
             let at = match i % 9 {
                 6 => i - 3,
@@ -959,6 +1133,13 @@ impl Document {
                 .collect();
             map.add(shape, &points, 0.3);
         }
+        if extras > 0 {
+            let style = BorderStyle::Ornate;
+            map.add(Shape::Border { style }, &[[0.0; 2], MAP_SIZE], 1.0);
+            map.add(Shape::Compass { size: 250.0 }, &[[1700.0, 1100.0]], 1.0);
+            let text = "Many Objects".to_owned();
+            map.add(Shape::Title { text, size: 60.0 }, &[[400.0, 150.0]], 1.0);
+        }
         map.mark_saved();
         map.undo.clear();
         map
@@ -991,10 +1172,49 @@ mod tests {
             Kind::Mountains,
             Kind::Hills,
             Kind::Country,
+            Kind::Border,
+            Kind::Compass,
+            Kind::Title,
         ] {
             assert!(map.objects().iter().any(|o| o.kind() == kind), "{kind:?}");
         }
         assert!(!map.is_unsaved() && !map.can_undo());
+    }
+
+    #[test]
+    fn borders_have_any_two_opposite_corners() {
+        let mut map = Document::default();
+        for points in [
+            [[100.0, 50.0], [900.0, 650.0]],
+            [[900.0, 50.0], [100.0, 650.0]],
+        ] {
+            let style = BorderStyle::Lines;
+            let id = map.add(Shape::Border { style }, &points, 1.0);
+            let border = map.get(id).unwrap();
+            assert_eq!(border.border_box(), Some([[100.0, 50.0], [900.0, 650.0]]));
+            assert_eq!(border.line().len(), 4);
+        }
+        let land = add(&mut map);
+        assert_eq!(map.get(land).unwrap().border_box(), None);
+    }
+
+    #[test]
+    fn titles_fit_their_text() {
+        let mut map = Document::default();
+        let mut widths = Vec::new();
+        for text in ["", "Oz", "The Wonderful Land of Oz"] {
+            let text = text.to_owned();
+            let id = map.add(Shape::Title { text, size: 50.0 }, &[[500.0, 300.0]], 1.0);
+            let title = map.get(id).unwrap();
+            let [min, max] = title.title_panel().unwrap();
+            for p in title.lettering().iter().flat_map(|g| g.corners()) {
+                assert!((0..2).all(|k| min[k] < p[k] && p[k] < max[k]), "{p:?}");
+            }
+            let [outer_min, outer_max] = title.symbol_box().unwrap();
+            assert!(outer_min[0] < min[0] && outer_max[1] > max[1]);
+            widths.push(max[0] - min[0]);
+        }
+        assert!(widths[0] > 0.0 && widths[0] <= widths[1] && widths[1] < widths[2]);
     }
 
     #[test]

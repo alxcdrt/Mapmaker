@@ -23,6 +23,15 @@ impl View {
         }
     }
 
+    /// Shows the whole of an area.
+    pub fn fit_area([min, max]: [Point; 2], pixels: Point) -> Self {
+        let size = [max[0] - min[0], max[1] - min[1]];
+        Self {
+            center: [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0],
+            ..Self::fit(size, pixels)
+        }
+    }
+
     /// Moves the map by a number of pixels.
     pub fn pan(&mut self, pixels: Point) {
         self.center[0] -= pixels[0] / self.scale;
@@ -37,11 +46,11 @@ impl View {
         ]
     }
 
-    /// Zooms, keeping the map point at `offset` in place. `fit_scale` is the
-    /// scale that shows the whole map, which zooming cannot go below.
-    pub fn zoom_at(&mut self, offset: Point, factor: f32, fit_scale: f32) {
+    /// Zooms, keeping the map point at `offset` in place, within
+    /// the given scales.
+    pub fn zoom_at(&mut self, offset: Point, factor: f32, [least, most]: [f32; 2]) {
         let fixed = self.map_point(offset);
-        self.scale = (self.scale * factor).clamp(fit_scale, fit_scale * Self::MAX_ZOOM);
+        self.scale = (self.scale * factor).clamp(least, most);
         self.center = [
             fixed[0] - offset[0] / self.scale,
             fixed[1] - offset[1] / self.scale,
@@ -61,11 +70,18 @@ mod tests {
             view.scale *= 2.0;
             let cursor = [220.0, -130.0];
             let before = view.map_point(cursor);
-            view.zoom_at(cursor, factor, fit.scale);
+            view.zoom_at(cursor, factor, [fit.scale, fit.scale * View::MAX_ZOOM]);
             let after = view.map_point(cursor);
             assert!(crate::geometry::distance(before, after) < 1e-2);
             assert!(view.scale >= fit.scale && view.scale <= fit.scale * View::MAX_ZOOM);
         }
+    }
+
+    #[test]
+    fn areas_fit() {
+        let view = View::fit_area([[-500.0, 100.0], [1500.0, 1100.0]], [1000.0, 800.0]);
+        assert_eq!(view.map_point([-500.0, 0.0]), [-500.0, 600.0]);
+        assert_eq!(view.scale, 0.5);
     }
 
     #[test]

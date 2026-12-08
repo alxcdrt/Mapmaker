@@ -25,12 +25,17 @@ Choose a tool, then drag to draw or click to add a place. Areas close by themsel
 | Town | T | A place: click where it is |
 | Point of Interest | P | A place: click where it is, then choose its symbol in the panel on the right |
 | Label | N | A line that the text follows |
+| Title | I | A title on a scroll: click where it is |
+| Compass Rose | W | A compass rose: click where it is |
+| Border | E | A rectangle around the map, from corner to corner |
 
 Bridges appear by themselves where roads cross rivers. Trees, mountains and hills make way for roads and trails.
 
 Countries share no land: where they overlap, the one in front has it. New countries are in front; use **Bring to Front** in the panel on the right to change that. To select land that a country covers, click its coast.
 
-After adding a place, label or country, type its name. Press Enter or click the map when you are done.
+A map can have one border; drawing again moves it. Everything outside it is hidden, not deleted, so land can run off the edge.
+
+After adding a place, label, title or country, type its name. Press Enter or click the map when you are done.
 
 ## Changing objects
 
@@ -46,7 +51,8 @@ With the Select tool, click an object to select it. Then:
 | Write notes about it | Use the panel on the right |
 | Swap a river's source and mouth, or turn a label around | **Reverse** in the panel on the right |
 | Move the name of a place or country | Select the place or country, then drag its name |
-| Change a name, symbol, color, text size or letter spacing | Use the panel on the right |
+| Resize the border | Click it, then drag one of its points |
+| Change a name, symbol, style, color, size or letter spacing | Use the panel on the right |
 
 Escape abandons what you are drawing or moving, or else deselects. Undo with Ctrl+Z and redo with Ctrl+Y or Ctrl+Shift+Z.
 
@@ -62,7 +68,8 @@ Turn the mouse wheel to zoom. To pan, drag with the middle mouse button, hold Sp
 | Open a map | **Open** or Ctrl+O |
 | Save | **Save** or Ctrl+S |
 | Save to another file | **Save As** or Ctrl+Shift+S |
-| Save an image | **Export PNG**: the visible map, at four times its size on screen |
+| Save an image | **Export PNG**: the whole map within its border, 8000 pixels along its longer side. Without a border, the visible map at four times its size on screen |
+| Save an image of part of a map with a border | **Export View**: the visible map, at four times its size on screen |
 
 Maps are saved as `.mapmaker` files. A `*` in the window title means that there are unsaved changes.
 

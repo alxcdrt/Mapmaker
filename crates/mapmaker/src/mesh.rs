@@ -1,6 +1,6 @@
 //! Turns map contents into colored triangles.
 
-use crate::{relief, symbols};
+use crate::{ornaments, relief, symbols};
 use lyon::math::{Point as LyonPoint, point};
 use lyon::path::Path;
 use lyon::tessellation::{
@@ -58,9 +58,13 @@ pub enum Layer {
     Bridges,
     CountryBorder,
     CountryWash,
+    Compasses,
     Places,
     LetterEdges,
     Letters,
+    Titles,
+    /// The border around the map.
+    Frame,
 }
 
 /// The layer that trees and relief are drawn in front of.
@@ -173,6 +177,22 @@ impl Part {
             Shape::Place { style, .. } => {
                 let at = object.anchor;
                 part.layer(Layer::Places, |mesh, _| symbols::draw(mesh, *style, at));
+            }
+            Shape::Compass { size } => {
+                part.layer(Layer::Compasses, |mesh, _| {
+                    ornaments::draw_compass(mesh, object.anchor, *size)
+                });
+            }
+            Shape::Title { size, .. } => {
+                part.add_title(*size);
+                return part;
+            }
+            Shape::Border { style } => {
+                if let Some(inside) = object.border_box() {
+                    part.layer(Layer::Frame, |mesh, _| {
+                        ornaments::draw_border(mesh, *style, inside)
+                    });
+                }
             }
             Shape::Label { .. } => {}
         }
@@ -357,6 +377,18 @@ impl Part {
             .collect();
     }
 
+    fn add_title(&mut self, size: f32) {
+        let object = self.object.clone();
+        self.layer(Layer::Titles, |mesh, _| {
+            if let Some(panel) = object.title_panel() {
+                ornaments::draw_panel(mesh, panel, size);
+            }
+            for glyph in object.lettering() {
+                mesh.fill(&glyph_path(&label::outline(&glyph)), INK);
+            }
+        });
+    }
+
     fn add_lettering(&mut self) {
         let glyphs = self.object.lettering();
         let paths: Vec<(Path, f32)> = glyphs
@@ -512,7 +544,7 @@ pub fn sea() -> Mesh {
     mesh
 }
 
-fn glyph_path(segments: &[Segment]) -> Path {
+pub fn glyph_path(segments: &[Segment]) -> Path {
     let p = |p: Point| point(p[0], p[1]);
     let mut builder = Path::builder();
     for segment in segments {

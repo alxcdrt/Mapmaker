@@ -8,7 +8,9 @@ use crate::gpu::{GpuMap, GpuMeshes, MapPainter};
 use crate::mesh::{self, MapMesh};
 use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 use eframe::{egui, egui_wgpu, wgpu};
-use map_core::document::{CountryColor, Document, Kind, LABEL_SIZES, RoadStyle, Shape, Style};
+use map_core::document::{
+    BorderStyle, COMPASS_SIZES, CountryColor, Document, Kind, LABEL_SIZES, RoadStyle, Shape, Style,
+};
 use map_core::editor::{Editor, Tool};
 use map_core::file;
 use map_core::view::View;
@@ -16,7 +18,7 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
-const TOOLS: [(Tool, &str, Key); 13] = [
+const TOOLS: [(Tool, &str, Key); 16] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Draw(Kind::Land), "Land", Key::A),
     (Tool::Draw(Kind::Lake), "Lake", Key::L),
@@ -30,6 +32,9 @@ const TOOLS: [(Tool, &str, Key); 13] = [
     (Tool::Place(Style::Town), "Town", Key::T),
     (Tool::Place(Style::Castle), "Point of Interest", Key::P),
     (Tool::Draw(Kind::Label), "Label", Key::N),
+    (Tool::Title, "Title", Key::I),
+    (Tool::Compass, "Compass Rose", Key::W),
+    (Tool::Draw(Kind::Border), "Border", Key::E),
 ];
 
 #[derive(Clone, Copy)]
@@ -39,6 +44,7 @@ enum Command {
     Save,
     SaveAs,
     Export,
+    ExportView,
     Undo,
     Redo,
     Delete,
@@ -126,7 +132,19 @@ impl App {
         }
     }
 
+    /// Exports the whole map if it has a border, or else its visible part.
     pub fn export(&self, path: &Path) -> Result<(), Box<dyn Error>> {
+        let border = self.canvas.editor.document().border();
+        let Some(area) = border.and_then(|b| b.border_outside()) else {
+            return self.export_visible(path);
+        };
+        let state = &self.render_state;
+        let (view, pixels) = export::whole(area);
+        let image = export::render(&state.device, &state.queue, &self.map, view, pixels, 1)?;
+        export::save(&image, path)
+    }
+
+    fn export_visible(&self, path: &Path) -> Result<(), Box<dyn Error>> {
         let view = self.canvas.view.ok_or("the map is not visible yet")?;
         self.export_view(path, view, export::SCALE)
     }
@@ -138,9 +156,9 @@ impl App {
         export::save(&image, path)
     }
 
-    /// Exports and tells the user how it went.
-    pub fn export_and_report(&mut self, path: &Path) {
-        self.message = Some(match self.export(path) {
+    /// Tells the user how an export went.
+    pub fn report_export(&mut self, path: &Path, result: Result<(), Box<dyn Error>>) {
+        self.message = Some(match result {
             Ok(()) => format!("Saved {}", path.display()),
             Err(error) => format!("Could not export to {}: {error}", path.display()),
         });
@@ -169,10 +187,14 @@ impl App {
             Command::SaveAs => {
                 self.save(true);
             }
-            Command::Export => {
+            Command::Export | Command::ExportView => {
                 let dialog = rfd::FileDialog::new().add_filter("PNG image", &["png"]);
                 if let Some(path) = dialog.set_file_name("map.png").save_file() {
-                    self.export_and_report(&path);
+                    let result = match command {
+                        Command::Export => self.export(&path),
+                        _ => self.export_visible(&path),
+                    };
+                    self.report_export(&path, result);
                 }
             }
         }
@@ -283,6 +305,7 @@ impl App {
         let editor = &self.canvas.editor;
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
+            let bordered = editor.document().border().is_some();
             for (name, hint, chosen) in [
                 ("New", "Ctrl+N", Command::New),
                 ("Open…", "Ctrl+O", Command::Open),
@@ -290,10 +313,22 @@ impl App {
                 ("Save As…", "Ctrl+Shift+S", Command::SaveAs),
                 (
                     "Export PNG…",
-                    "Save the visible map as an image",
+                    if bordered {
+                        "Save the whole map as an image"
+                    } else {
+                        "Save the visible map as an image"
+                    },
                     Command::Export,
                 ),
+                (
+                    "Export View…",
+                    "Save only the visible part of the map as an image",
+                    Command::ExportView,
+                ),
             ] {
+                if matches!(chosen, Command::ExportView) && !bordered {
+                    continue;
+                }
                 if ui.button(name).on_hover_text(hint).clicked() {
                     command = Some(chosen);
                 }
@@ -346,6 +381,22 @@ fn text_field(ui: &mut egui::Ui, text: &mut String, id: egui::Id, start: bool) -
     }
     let field = egui::TextEdit::singleline(text).id(id);
     ui.add(field.desired_width(f32::INFINITY))
+}
+
+/// A slider for a size. Returns whether it is finished with.
+fn size_field(
+    ui: &mut egui::Ui,
+    name: &str,
+    size: &mut f32,
+    sizes: std::ops::RangeInclusive<f32>,
+) -> bool {
+    ui.add_space(6.0);
+    ui.label(name);
+    let slider = egui::Slider::new(size, sizes)
+        .clamping(egui::SliderClamping::Edits)
+        .max_decimals(0);
+    let response = ui.add(slider);
+    response.drag_stopped() || response.lost_focus()
 }
 
 /// A button that shows a country's color.
@@ -417,13 +468,7 @@ fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
                 ("Size", size, LABEL_SIZES),
                 ("Letter spacing", tracking, 0.0..=80.0),
             ] {
-                ui.add_space(6.0);
-                ui.label(name);
-                let slider = egui::Slider::new(value, range)
-                    .clamping(egui::SliderClamping::Edits)
-                    .max_decimals(0);
-                let response = ui.add(slider);
-                finished |= response.drag_stopped() || response.lost_focus();
+                finished |= size_field(ui, name, value, range);
             }
         }
         Shape::Country {
@@ -432,13 +477,7 @@ fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
             ui.add_space(6.0);
             ui.label("Name");
             finished |= text_field(ui, name, id, start).lost_focus();
-            ui.add_space(6.0);
-            ui.label("Name size");
-            let slider = egui::Slider::new(size, LABEL_SIZES)
-                .clamping(egui::SliderClamping::Edits)
-                .max_decimals(0);
-            let response = ui.add(slider);
-            finished |= response.drag_stopped() || response.lost_focus();
+            finished |= size_field(ui, "Name size", size, LABEL_SIZES);
             ui.add_space(6.0);
             ui.label("Color");
             let mut chosen = *color;
@@ -465,6 +504,26 @@ fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
                 editor.bring_to_front();
                 return;
             }
+        }
+        Shape::Title { text, size } => {
+            ui.add_space(6.0);
+            ui.label("Text");
+            finished |= text_field(ui, text, id, start).lost_focus();
+            finished |= size_field(ui, "Size", size, LABEL_SIZES);
+        }
+        Shape::Compass { size } => finished |= size_field(ui, "Size", size, COMPASS_SIZES),
+        Shape::Border { style } => {
+            ui.add_space(6.0);
+            let mut chosen = *style;
+            ui.horizontal(|ui| {
+                for style in BorderStyle::ALL {
+                    ui.radio_value(&mut chosen, style, style.name());
+                }
+            });
+            if chosen != *style {
+                editor.set_border_style(chosen);
+            }
+            return;
         }
         Shape::Road { style } => {
             ui.add_space(6.0);
@@ -704,6 +763,7 @@ mod tests {
             Tool::Place(Style::Town),
             Tool::Draw(Kind::Label),
             Tool::Draw(Kind::Country),
+            Tool::Title,
         ] {
             let ctx = egui::Context::default();
             let mut editor = Editor::default();
@@ -727,6 +787,7 @@ mod tests {
                 Shape::Place { name, .. } => name.clone(),
                 Shape::Label { text, .. } => text.clone(),
                 Shape::Country { name, .. } => name.clone(),
+                Shape::Title { text, .. } => text.clone(),
                 _ => panic!("not something with a name"),
             };
             assert_eq!(text(&editor), "Cf");
@@ -811,6 +872,38 @@ mod tests {
         colors.retain(|&color| color != CountryColor::Red);
         assert_eq!(colors.len(), 7, "{colors:?}");
         assert!(to_front > 0);
+    }
+
+    #[test]
+    fn borders_can_be_changed_in_the_panel() {
+        let mut document = Document::default();
+        let style = BorderStyle::Lines;
+        let corners = [[0.0, 0.0], [500.0, 400.0]];
+        let id = document.add(Shape::Border { style }, &corners, 1.0);
+        document.commit();
+        let before = document.objects().to_vec();
+        let mut editor = Editor::new(document);
+        editor.select(Some(id));
+        let ctx = egui::Context::default();
+        let mut styles = Vec::new();
+        for y in (20..100).step_by(6) {
+            for x in (6..220).step_by(8) {
+                let pos = egui::pos2(x as f32, y as f32);
+                for pressed in [None, Some(true), Some(false)] {
+                    panel_frame(&ctx, &mut editor, pointer(pos, pressed));
+                }
+                if let Shape::Border { style } = editor.selected().unwrap().shape
+                    && style != BorderStyle::Lines
+                {
+                    if !styles.contains(&style) {
+                        styles.push(style);
+                    }
+                    editor.undo();
+                    assert_eq!(editor.document().objects(), before);
+                }
+            }
+        }
+        assert_eq!(styles, [BorderStyle::Scale, BorderStyle::Ornate]);
     }
 
     /// Moves the pointer, and presses or releases its button if given.

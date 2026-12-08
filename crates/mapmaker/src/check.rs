@@ -110,7 +110,9 @@ impl Check {
             self.phase_start = Some(now);
             if self.phase == Phase::Navigate {
                 // A failed export must leave a message and a working window.
-                app.export_and_report(&self.folder.join("no such folder").join("map.png"));
+                let path = self.folder.join("no such folder").join("map.png");
+                let result = app.export(&path);
+                app.report_export(&path, result);
             }
         }
         if let Some(last) = self.last_frame.replace(now)

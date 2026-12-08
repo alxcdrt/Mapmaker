@@ -1,6 +1,6 @@
 //! Saving maps to files.
 
-use crate::document::{Document, Kind, Object, Shape};
+use crate::document::{Document, Kind, Object, SMALLEST_BORDER, Shape};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -10,7 +10,8 @@ use std::path::Path;
 pub const EXTENSION: &str = "mapmaker";
 /// 1: land, lakes, rivers, forests and labels. 2: places.
 /// 3: roads, mountains and hills. 4: countries.
-const VERSION: u32 = 4;
+/// 5: borders, compass roses and titles.
+const VERSION: u32 = 5;
 /// Map positions beyond this are surely a mistake.
 const FARTHEST: f32 = 1e6;
 
@@ -65,6 +66,7 @@ fn decode(text: &str) -> Result<Document, LoadError> {
     let contents: Contents =
         serde_json::from_str(text).map_err(|e| LoadError::Damaged(e.to_string()))?;
     let mut ids = HashSet::new();
+    let mut has_border = false;
     for object in &contents.objects {
         if !ids.insert(object.id) {
             return damaged("two objects have the same ID");
@@ -75,8 +77,19 @@ fn decode(text: &str) -> Result<Document, LoadError> {
         if object.points.len() < object.kind().minimum_points() {
             return damaged("an object has too few points");
         }
-        if object.kind() == Kind::Place && object.points.len() != 1 {
-            return damaged("a place has too many points");
+        if object.kind().is_point() && object.points.len() != 1 {
+            return damaged("an object has too many points");
+        }
+        if object.kind() == Kind::Border {
+            // Positions are rounded, so the sides may be a little too short.
+            let smallest = SMALLEST_BORDER - 1.0;
+            let large = |[min, max]: [[f32; 2]; 2]| (0..2).all(|k| max[k] - min[k] >= smallest);
+            if !object.border_box().is_some_and(large) {
+                return damaged("the border is not a large enough rectangle");
+            }
+            if std::mem::replace(&mut has_border, true) {
+                return damaged("there are two borders");
+            }
         }
         let sensible = |v: &f32| v.is_finite() && v.abs() <= FARTHEST;
         let mut numbers = object.points.iter().flatten().chain(&object.anchor);
@@ -91,6 +104,7 @@ fn decode(text: &str) -> Result<Document, LoadError> {
                 size,
                 ..
             } => [x, y, size],
+            Shape::Compass { size } | Shape::Title { size, .. } => [size, 0.0, 0.0],
             _ => [0.0; 3],
         };
         if !numbers.all(sensible) || !sensible(&object.roughness) || !lettering.iter().all(sensible)
@@ -206,7 +220,7 @@ mod tests {
     fn bad_files_are_refused() {
         assert!(matches!(decode("hello"), Err(LoadError::NotAMap)));
         assert!(matches!(decode("{}"), Err(LoadError::NotAMap)));
-        let newer = r#"{"version": 5, "something": "new"}"#;
+        let newer = r#"{"version": 6, "something": "new"}"#;
         assert!(matches!(decode(newer), Err(LoadError::Newer)));
 
         let good = encode(&Document::demo()).unwrap();
@@ -218,7 +232,7 @@ mod tests {
         };
         let is_damaged = |result| matches!(result, Err(LoadError::Damaged(_)));
         assert!(is_damaged(replaced("\"id\": 2", "\"id\": 1")));
-        assert!(is_damaged(replaced("\"next_id\": 25", "\"next_id\": 24")));
+        assert!(is_damaged(replaced("\"next_id\": 28", "\"next_id\": 27")));
         assert!(is_damaged(replaced(
             "\"kind\": \"lake\"",
             "\"kind\": \"volcano\""
@@ -247,6 +261,21 @@ mod tests {
             assert!(country.contains(from), "{from}");
             assert!(is_damaged(decode(&country.replacen(from, to, 1))));
         }
+
+        let border = |points: &[[f32; 2]], count| {
+            let mut map = Document::default();
+            for _ in 0..count {
+                let style = crate::document::BorderStyle::Lines;
+                map.add(Shape::Border { style }, points, 1.0);
+            }
+            decode(&encode(&map).unwrap())
+        };
+        assert!(border(&[[0.0, 0.0], [200.0, -200.0]], 1).is_ok());
+        assert!(is_damaged(border(&[[0.0, 0.0], [200.0, 200.0]], 2)));
+        assert!(is_damaged(border(&[[0.0, 0.0], [200.0, 50.0]], 1)));
+        assert!(is_damaged(border(&[[0.0; 2], [200.0; 2], [300.0; 2]], 1)));
+        assert!(is_damaged(replaced("\"scale\"", "\"fish\"")));
+        assert!(is_damaged(replaced("\"size\": 250.0", "\"size\": 1e30")));
 
         // A place with two points.
         let demo = Document::demo();
@@ -308,6 +337,26 @@ mod tests {
         assert_eq!(ids, (1..=20).collect::<Vec<_>>());
         assert_eq!(map.next_id(), 22);
         assert_eq!(map.objects()[18].notes, "The Queen's Road\nPaved");
+        let demo = Document::demo();
+        for (old, new) in map.objects().iter().zip(demo.objects()) {
+            assert!(old.looks_like(new), "{:?}", old.id);
+        }
+        let again = decode(&encode(&map).unwrap()).unwrap();
+        assert_eq!(again.objects(), map.objects());
+    }
+
+    #[test]
+    fn maps_from_version_4_open() {
+        let text = include_str!("../tests/data/version-4.mapmaker");
+        assert!(text.contains("\"version\": 4"));
+        let map = decode(text).unwrap();
+        let ids: Vec<u64> = map.objects().iter().map(|o| o.id.0).collect();
+        assert_eq!(ids, (1..=23).collect::<Vec<_>>());
+        assert_eq!(map.next_id(), 25);
+        assert_eq!(
+            map.objects()[22].notes,
+            "The Duchy of Ostmere\nFounded in 1204"
+        );
         let demo = Document::demo();
         for (old, new) in map.objects().iter().zip(demo.objects()) {
             assert!(old.looks_like(new), "{:?}", old.id);

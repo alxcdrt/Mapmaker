@@ -5,6 +5,7 @@ mod export;
 mod files;
 mod gpu;
 mod mesh;
+mod ornaments;
 mod relief;
 mod symbols;
 

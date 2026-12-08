@@ -47,9 +47,22 @@ impl Canvas {
         };
     }
 
-    /// The view of the whole map.
+    /// The view of the whole map, or of its border if it has one.
     pub fn fit(&self) -> View {
-        View::fit(MAP_SIZE, self.pixels.map(|p| p as f32))
+        let pixels = self.pixels.map(|p| p as f32);
+        match self.editor.document().border() {
+            Some(border) => match border.border_outside() {
+                Some(area) => View::fit_area(area, pixels),
+                None => View::fit(MAP_SIZE, pixels),
+            },
+            None => View::fit(MAP_SIZE, pixels),
+        }
+    }
+
+    /// How far the map can be zoomed out and in.
+    fn scales(&self) -> [f32; 2] {
+        let usual = View::fit(MAP_SIZE, self.pixels.map(|p| p as f32)).scale;
+        [usual.min(self.fit().scale), usual * View::MAX_ZOOM]
     }
 
     /// Shows the map, drawn by `paint_map`, and handles the mouse.
@@ -66,7 +79,7 @@ impl Canvas {
             let offset = (cursor - rect.center()) * ratio;
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                view.zoom_at([offset.x, offset.y], (scroll * 0.004).exp(), fit.scale);
+                view.zoom_at([offset.x, offset.y], (scroll * 0.004).exp(), self.scales());
             }
         }
 
@@ -90,7 +103,7 @@ impl Canvas {
 
         // Places are added by a click, so they start when the button goes down.
         // A press and release within one frame is only seen as a click.
-        let placing = matches!(self.editor.tool(), Tool::Place(_)) && !space;
+        let placing = self.editor.tool().is_for_clicking() && !space;
         if placing
             && (pressed || response.clicked())
             && self.drag == Drag::None
@@ -152,8 +165,8 @@ impl Canvas {
         self.typing = ui.ctx().text_edit_focused();
         let cursor = match self.editor.tool() {
             _ if space || self.drag == Drag::Pan => egui::CursorIcon::Grab,
-            Tool::Draw(_) | Tool::Place(_) => egui::CursorIcon::Crosshair,
             Tool::Select => egui::CursorIcon::Default,
+            _ => egui::CursorIcon::Crosshair,
         };
         response.on_hover_cursor(cursor);
 
@@ -189,7 +202,7 @@ impl Canvas {
         {
             let mut boxes = vec![Rect::from_points(&symbol.map(to_screen))];
             let letters = object.lettering();
-            if !letters.is_empty() {
+            if object.kind() == Kind::Place && !letters.is_empty() {
                 let corners: Vec<Pos2> = letters
                     .iter()
                     .flat_map(|g| g.corners().map(to_screen))
@@ -200,10 +213,11 @@ impl Canvas {
                 painter.rect_stroke(shape.expand(2.0), 3.0, stroke, egui::StrokeKind::Outside);
             }
         } else if let Some(object) = selected {
+            let step = if object.kind() == Kind::Border { 1 } else { 2 };
             let line = object
                 .line()
                 .into_iter()
-                .step_by(2)
+                .step_by(step)
                 .map(to_screen)
                 .collect();
             painter.add(if object.kind().is_area() {
@@ -211,7 +225,7 @@ impl Canvas {
             } else {
                 egui::Shape::line(line, stroke)
             });
-            for (i, p) in object.map_points().into_iter().enumerate() {
+            for (i, p) in object.handles().into_iter().enumerate() {
                 // A river's source or a label's start stands out.
                 let source = i == 0 && matches!(object.kind(), Kind::River | Kind::Label);
                 let fill = if source { HIGHLIGHT } else { Color32::WHITE };
@@ -390,7 +404,7 @@ mod tests {
         );
 
         // Clicking the sea deselects.
-        screen.click(pos2(20.0, 20.0), PointerButton::Primary);
+        screen.click(pos2(60.0, 300.0), PointerButton::Primary);
         assert!(screen.canvas.editor.selected().is_none());
     }
 
@@ -489,5 +503,34 @@ mod tests {
             screen.canvas.editor.selected().unwrap().points.len(),
             lake.points.len() + 1
         );
+    }
+
+    #[test]
+    fn the_whole_border_can_be_seen() {
+        use map_core::document::{BorderStyle, Document, Shape};
+        let canvas = |corners: &[Point]| {
+            let mut map = Document::default();
+            if !corners.is_empty() {
+                let style = BorderStyle::Lines;
+                map.add(Shape::Border { style }, corners, 1.0);
+            }
+            let mut canvas = Canvas::new(Editor::default());
+            canvas.pixels = [1000, 700];
+            canvas.open(Editor::new(map));
+            canvas
+        };
+        let usual = canvas(&[]);
+        let [least, most] = usual.scales();
+        assert_eq!((usual.fit().scale, least, most), (0.5, 0.5, 4.0));
+        // Wider than usual, with the border's width on both sides.
+        let wide = canvas(&[[-1000.0, 0.0], [2900.0, 1400.0]]);
+        assert_eq!(wide.fit().center, [950.0, 700.0]);
+        assert!((wide.fit().scale - 0.25).abs() < 1e-4);
+        assert_eq!(wide.scales(), [wide.fit().scale, most]);
+        // A small one does not limit zooming out.
+        let small = canvas(&[[100.0, 100.0], [500.0, 400.0]]);
+        assert!(small.fit().scale > 1.0 && small.fit().scale < most);
+        assert_eq!(small.scales(), [least, most]);
+        assert!(small.view.is_none(), "it starts with the view that fits");
     }
 }

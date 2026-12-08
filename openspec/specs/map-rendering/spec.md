@@ -132,7 +132,7 @@ The system SHALL draw places as ink symbols in front of land, water and trees, w
 - **THEN** the one lower on the map covers the one behind it
 
 ### Requirement: Readable lettering
-The system SHALL draw names and labels in front of everything else, with a parchment edge that separates them from what is behind.
+The system SHALL draw names and labels in front of everything else except titles and the border, with a parchment edge that separates them from what is behind.
 
 #### Scenario: Name crosses a forest
 - **WHEN** a name or label lies over trees or lines
@@ -141,6 +141,10 @@ The system SHALL draw names and labels in front of everything else, with a parch
 #### Scenario: Letters are close together
 - **WHEN** the letters of a label nearly touch
 - **THEN** the edge of one letter does not cover another letter
+
+#### Scenario: Title covers a label
+- **WHEN** a title's panel lies over a name or label
+- **THEN** the panel hides the part it covers
 
 ### Requirement: Long labels
 The system SHALL draw labels that are longer than their line by continuing straight past both ends.

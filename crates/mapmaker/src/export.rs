@@ -2,12 +2,15 @@
 
 use crate::gpu::{GpuMap, MapPainter, SAMPLES, STENCIL_FORMAT};
 use eframe::wgpu;
+use map_core::Point;
 use map_core::view::View;
 use std::error::Error;
 use std::path::Path;
 
 /// How many times larger than the screen exported images are.
 pub const SCALE: u32 = 4;
+/// Longer side of an exported map with a border, in pixels.
+const WHOLE: f32 = 8000.0;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Images are drawn in tiles to stay within the GPU's texture size limit.
 const TILE: u32 = 2048;
@@ -15,6 +18,19 @@ const TILE: u32 = 2048;
 pub struct Image {
     pub size: [u32; 2],
     pub rgb: Vec<u8>,
+}
+
+/// The view and size of an image of a whole area.
+pub fn whole([min, max]: [Point; 2]) -> (View, [u32; 2]) {
+    let size = [max[0] - min[0], max[1] - min[1]];
+    let scale = WHOLE / size[0].max(size[1]);
+    let pixels = size.map(|v| (v * scale).round().max(1.0) as u32);
+    // The shorter side is rounded, but the scale is that of the longer one.
+    let view = View {
+        scale,
+        ..View::fit_area([min, max], pixels.map(|p| p as f32))
+    };
+    (view, pixels)
 }
 
 /// Draws what `view` shows in an area of `pixels`, enlarged by `scale`.
@@ -168,8 +184,9 @@ mod tests {
     use super::*;
     use crate::gpu::GpuMeshes;
     use crate::mesh::MapMesh;
-    use map_core::Point;
-    use map_core::document::{CountryColor, Document, MAP_SIZE, RoadStyle, Shape, Style};
+    use map_core::document::{
+        BorderStyle, CountryColor, Document, MAP_SIZE, RoadStyle, Shape, Style,
+    };
     use std::sync::LazyLock;
 
     /// Shared, because some drivers hang when several are opened at once.
@@ -673,5 +690,162 @@ mod tests {
             rgb: vec![0; 3],
         };
         assert!(save(&image, Path::new("no/such/folder/map.png")).is_err());
+    }
+
+    fn border(map: &mut Document, style: BorderStyle) {
+        let corners = [[400.0, 300.0], [1600.0, 1100.0]];
+        map.add(Shape::Border { style }, &corners, 1.0);
+    }
+
+    #[test]
+    fn whole_maps_are_exported() {
+        let (device, queue) = &*GPU;
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([1000.0, 700.0], 900.0), 0.0);
+        border(&mut map, BorderStyle::Lines);
+        let mut mesh = MapMesh::default();
+        mesh.update(map.objects());
+        let gpu_map = GpuMeshes::new(device).update(device, &mesh);
+        let area = map.border().unwrap().border_outside().unwrap();
+        let (view, pixels) = whole(area);
+        // 1300 x 900 map units.
+        assert_eq!(pixels, [8000, 5538]);
+        let image = render(device, queue, &gpu_map, view, pixels, 1).unwrap();
+        assert_eq!(image.size, pixels);
+        // Parchment at the edges, the border's thick line, then land.
+        let scale = view.scale;
+        let at = |units: f32| (units * scale) as usize;
+        for (x, y) in [(2, 2), (7997, 5535)] {
+            assert!(red(&image, x, y) > 180);
+        }
+        for (x, y) in [
+            (38.0, 400.0),
+            (600.0, 38.0),
+            (1262.0, 400.0),
+            (600.0, 862.0),
+        ] {
+            assert!(red(&image, at(x), at(y)) < 110, "{x} {y}");
+        }
+        assert!(red(&image, 4000, 2769) > 200);
+
+        let tall = whole([[0.0, 0.0], [300.0, 1200.0]]);
+        assert_eq!(tall.1, [2000, 8000]);
+        assert_eq!(tall.0.center, [150.0, 600.0]);
+    }
+
+    fn label(map: &mut Document, text: &str, at: Point) {
+        let label = Shape::Label {
+            text: text.to_owned(),
+            size: 80.0,
+            tracking: 4.0,
+        };
+        map.add(label, &[[at[0] - 1.0, at[1]], [at[0] + 1.0, at[1]]], 1.0);
+    }
+
+    #[test]
+    fn borders_hide_what_is_outside() {
+        let mut crowded = Document::default();
+        crowded.add(Shape::Land, &circle([1000.0, 700.0], 900.0), 0.0);
+        crowded.add(Shape::Forest, &circle([400.0, 700.0], 200.0), 0.0);
+        label(
+            &mut crowded,
+            "A long label across the edge",
+            [1600.0, 700.0],
+        );
+        let plain = draw(&crowded, PAPER, 1);
+        for style in BorderStyle::ALL {
+            border(&mut crowded, style);
+            let mut empty = Document::default();
+            border(&mut empty, style);
+            let (shown, bare) = (draw(&crowded, PAPER, 1), draw(&empty, PAPER, 1));
+            let width = map_core::document::BORDER_WIDTH as usize;
+            let mut ink = 0;
+            for y in 0..1400 {
+                for x in 0..2000 {
+                    let inside = (404..1596).contains(&x) && (304..1096).contains(&y);
+                    let outside = !(398..1602).contains(&x) || !(298..1102).contains(&y);
+                    // Corners may reach a little inside.
+                    let corner = !(440..1560).contains(&x) && !(340..1060).contains(&y);
+                    if inside && !corner {
+                        assert_eq!(rgb(&shown, x, y), rgb(&plain, x, y), "{style:?} {x} {y}");
+                    } else if outside {
+                        assert_eq!(rgb(&shown, x, y), rgb(&bare, x, y), "{style:?} {x} {y}");
+                        let beyond = !(400 - width..1600 + width).contains(&x)
+                            || !(300 - width..1100 + width).contains(&y);
+                        let dark = red(&shown, x, y) < 130;
+                        assert!(!(beyond && dark), "{style:?} {x} {y}");
+                        ink += dark as usize;
+                    }
+                }
+            }
+            assert!(ink > 10_000, "{style:?} {ink}");
+            let id = crowded.objects().last().unwrap().id;
+            crowded.remove(id);
+        }
+    }
+
+    #[test]
+    fn compass_roses_are_behind_places_and_lettering() {
+        let land = || {
+            let mut map = Document::default();
+            map.add(Shape::Land, &circle([1000.0, 700.0], 600.0), 0.0);
+            map
+        };
+        let compass = |map: &mut Document| {
+            map.add(Shape::Compass { size: 400.0 }, &[[1000.0, 700.0]], 1.0);
+        };
+        // Countries do not color it.
+        let area = rectangle([700.0, 400.0], [1300.0, 1000.0]);
+        let mut plain = land();
+        compass(&mut plain);
+        let mut washed = land();
+        compass(&mut washed);
+        country(&mut washed, &area, CountryColor::Blue);
+        let (plain, washed) = (draw(&plain, PAPER, 1), draw(&washed, PAPER, 1));
+        for y in 640..760 {
+            for x in 940..1060 {
+                assert_eq!(rgb(&plain, x, y), rgb(&washed, x, y), "{x} {y}");
+            }
+        }
+        // Places and letters cover it.
+        let count_same = |add: &dyn Fn(&mut Document)| {
+            let images = [false, true].map(|behind| {
+                let mut map = land();
+                add(&mut map);
+                if behind {
+                    compass(&mut map);
+                }
+                symbol_column(&map)
+            });
+            let pairs = images[0].iter().zip(&images[1]);
+            (pairs.filter(|(a, b)| a == b).count(), images[0].len())
+        };
+        let (same, all) = count_same(&|map| place(map, Style::Castle, [1000.0, 700.0]));
+        assert!(same * 10 > all * 9, "{same} of {all}");
+        let (bare, _) = count_same(&|_| ());
+        let (lettered, _) = count_same(&|map| label(map, "MMM", [1000.0, 700.0]));
+        assert!(lettered > bare + 100, "{lettered} {bare}");
+    }
+
+    #[test]
+    fn titles_hide_lettering() {
+        for text in ["", "Oz", "The Wonderful Land of Oz"] {
+            let map = |labeled: bool| {
+                let mut map = Document::default();
+                let text = text.to_owned();
+                map.add(Shape::Title { text, size: 80.0 }, &[[1000.0, 700.0]], 1.0);
+                if labeled {
+                    label(&mut map, "IIII", [1000.0, 720.0]);
+                }
+                let panel = map.objects()[0].title_panel().unwrap();
+                (draw(&map, PAPER, 1), panel)
+            };
+            let ((alone, [min, max]), (covering, _)) = (map(false), map(true));
+            for y in min[1] as usize..max[1] as usize {
+                for x in min[0] as usize..max[0] as usize {
+                    assert_eq!(rgb(&alone, x, y), rgb(&covering, x, y), "{text} {x} {y}");
+                }
+            }
+        }
     }
 }
