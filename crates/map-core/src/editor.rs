@@ -3,7 +3,9 @@
 //! `scale` is always the number of screen pixels per map unit.
 
 use crate::Point;
-use crate::document::{Document, Kind, Object, ObjectId, RoadStyle, Shape, Style};
+use crate::document::{
+    CountryColor, Document, Kind, LABEL_SIZES, Object, ObjectId, RoadStyle, Shape, Style,
+};
 use crate::geometry::{contains, distance, distance_to_line, nearest_segment, simplify};
 use std::sync::Arc;
 
@@ -18,8 +20,6 @@ const SMALLEST_DRAWING: f32 = 8.0;
 /// How far a drawing may be from the drawn line, in screen pixels.
 const DRAWING_TOLERANCE: f32 = 3.0;
 
-/// Allowed sizes of labels, in map units.
-pub const LABEL_SIZES: std::ops::RangeInclusive<f32> = 16.0..=160.0;
 /// Size of new labels, in screen pixels.
 const NEW_LABEL_SIZE: f32 = 36.0;
 
@@ -132,6 +132,11 @@ impl Editor {
         };
         self.gesture = if let Some(index) = point_at(object, p, scale) {
             Gesture::MovingPoint(index)
+        } else if let Shape::Country { name_offset, .. } = &object.shape
+            && is_in_name_box(object, p, TEXT_REACH / scale)
+        {
+            let p = object.from_map(p);
+            Gesture::MovingName([p[0] - name_offset[0], p[1] - name_offset[1]])
         } else if let Shape::Place { name_offset, .. } = &object.shape
             && (is_on_letters(object, p, 0.0)
                 || (!is_on(object, p, scale) && is_on_text(object, p, scale)))
@@ -168,7 +173,9 @@ impl Editor {
             }
             (Gesture::MovingName(grabbed), Some(object)) => {
                 let p = object.from_map(p);
-                if let Shape::Place { name_offset, .. } = &mut object.shape {
+                if let Shape::Place { name_offset, .. } | Shape::Country { name_offset, .. } =
+                    &mut object.shape
+                {
                     *name_offset = [p[0] - grabbed[0], p[1] - grabbed[1]];
                 }
             }
@@ -223,6 +230,8 @@ impl Editor {
         if points.len() < kind.minimum_points() {
             return;
         }
+        // Details drawn zoomed in keep a correspondingly fine line.
+        let fineness = (0.8 / scale).clamp(0.1, 1.0);
         let shape = match kind {
             Kind::Land => Shape::Land,
             Kind::Lake => Shape::Lake,
@@ -246,10 +255,13 @@ impl Editor {
                     tracking: size * 0.08,
                 }
             }
+            Kind::Country => {
+                self.selection = Some(self.document.add_country(&points, fineness));
+                self.naming = true;
+                return;
+            }
             Kind::Place => return,
         };
-        // Details drawn zoomed in keep a correspondingly fine line.
-        let fineness = (0.8 / scale).clamp(0.1, 1.0);
         self.selection = Some(self.document.add(shape, &points, fineness));
     }
 
@@ -278,22 +290,69 @@ impl Editor {
             self.select(in_front);
             return;
         }
-        let front_to_back = [
-            Kind::Road,
+        let areas = [
             Kind::Forest,
             Kind::Hills,
             Kind::Mountains,
             Kind::River,
             Kind::Lake,
-            Kind::Land,
         ];
-        let hit = front_to_back.iter().find_map(|&kind| {
-            let mut objects = self.document.objects().iter().rev();
-            objects
-                .find(|o| o.kind() == kind && is_on(o, p, scale))
-                .map(|o| o.id)
-        });
+        let hit = self
+            .first_on(Kind::Road, p, scale)
+            .or_else(|| self.border_at(p, scale))
+            .or_else(|| areas.iter().find_map(|&k| self.first_on(k, p, scale)))
+            .or_else(|| self.coast_at(p, scale))
+            .or_else(|| self.country_at(p))
+            .or_else(|| self.first_on(Kind::Land, p, scale));
         self.select(hit);
+    }
+
+    /// Objects of a kind, frontmost first.
+    fn of_kind(&self, kind: Kind) -> impl Iterator<Item = &Arc<Object>> {
+        let objects = self.document.objects().iter().rev();
+        objects.filter(move |o| o.kind() == kind)
+    }
+
+    fn first_on(&self, kind: Kind, p: Point, scale: f32) -> Option<ObjectId> {
+        let mut objects = self.of_kind(kind);
+        objects.find(|o| is_on(o, p, scale)).map(|o| o.id)
+    }
+
+    /// Whether `p` is on land rather than in the sea or a lake.
+    fn is_dry(&self, p: Point) -> bool {
+        self.of_kind(Kind::Land).any(|o| is_inside(o, p))
+            && !self.of_kind(Kind::Lake).any(|o| is_inside(o, p))
+    }
+
+    /// The country whose border is visible at `p`.
+    fn border_at(&self, p: Point, scale: f32) -> Option<ObjectId> {
+        if !self.is_dry(p) {
+            return None;
+        }
+        for country in self.of_kind(Kind::Country) {
+            if is_on_line(country, p, scale) {
+                return Some(country.id);
+            }
+            // It hides the borders of countries behind it.
+            if is_inside(country, p) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The land whose coast is visible at `p`.
+    fn coast_at(&self, p: Point, scale: f32) -> Option<ObjectId> {
+        let coast = self.of_kind(Kind::Land).find(|o| is_on_line(o, p, scale))?;
+        let mut others = self.of_kind(Kind::Land).filter(|o| o.id != coast.id);
+        let hidden = others.any(|o| is_inside(o, p) && !is_on_line(o, p, scale));
+        (!hidden).then_some(coast.id)
+    }
+
+    /// The country that has the land at `p`.
+    fn country_at(&self, p: Point) -> Option<ObjectId> {
+        let country = self.of_kind(Kind::Country).find(|o| is_inside(o, p))?;
+        self.is_dry(p).then_some(country.id)
     }
 
     /// Adds a point to the selected object's line at `p`.
@@ -417,6 +476,38 @@ impl Editor {
         }
     }
 
+    pub fn set_color(&mut self, new: CountryColor) {
+        let Some(object) = self.selected() else {
+            return;
+        };
+        let mut shape = object.shape.clone();
+        if let Shape::Country { color, .. } = &mut shape {
+            *color = new;
+            self.finish_change();
+            self.set_shape(shape);
+            self.finish_change();
+        }
+    }
+
+    /// Whether another country may have some of the selected country's land.
+    pub fn can_bring_to_front(&self) -> bool {
+        let front = self.of_kind(Kind::Country).next();
+        self.selected()
+            .is_some_and(|o| o.kind() == Kind::Country && front.is_some_and(|f| f.id != o.id))
+    }
+
+    /// Gives the selected country the land it shares with others.
+    pub fn bring_to_front(&mut self) {
+        if let Some(id) = self.selection
+            && self.can_bring_to_front()
+            && !self.is_busy()
+        {
+            self.document.commit();
+            self.document.bring_to_front(id);
+            self.document.commit();
+        }
+    }
+
     pub fn finish_change(&mut self) {
         if !self.is_busy() {
             self.document.commit();
@@ -463,7 +554,22 @@ fn is_on_letters(object: &Object, p: Point, reach: f32) -> bool {
     object.lettering().iter().any(|g| g.contains(p, reach))
 }
 
-/// Whether `p` is on a label or a place's name.
+/// Whether `p` is on the name of a country or between its letters.
+fn is_in_name_box(object: &Object, p: Point, reach: f32) -> bool {
+    let corners: Vec<Point> = object
+        .lettering()
+        .iter()
+        .flat_map(|g| g.corners())
+        .collect();
+    !corners.is_empty()
+        && (0..2).all(|k| {
+            let min = corners.iter().map(|c| c[k]).fold(f32::MAX, f32::min);
+            let max = corners.iter().map(|c| c[k]).fold(f32::MIN, f32::max);
+            p[k] >= min - reach && p[k] <= max + reach
+        })
+}
+
+/// Whether `p` is on a label or on the name of a place or country.
 fn is_on_text(object: &Object, p: Point, scale: f32) -> bool {
     if object.is_blank_label() {
         return is_on_line(object, p, scale);
@@ -478,6 +584,11 @@ fn is_on_text(object: &Object, p: Point, scale: f32) -> bool {
 fn may_be_near(object: &Object, p: Point, reach: f32) -> bool {
     let [min, max] = object.bounds();
     (0..2).all(|k| p[k] >= min[k] - reach && p[k] <= max[k] + reach)
+}
+
+/// Whether `p` is inside an area's outline.
+fn is_inside(object: &Object, p: Point) -> bool {
+    may_be_near(object, p, 0.0) && contains(&object.line(), p)
 }
 
 fn is_on_line(object: &Object, p: Point, scale: f32) -> bool {
@@ -792,6 +903,7 @@ mod tests {
         match &mut shape {
             Shape::Place { name, .. } => *name = new.to_owned(),
             Shape::Label { text, .. } => *text = new.to_owned(),
+            Shape::Country { name, .. } => *name = new.to_owned(),
             _ => panic!("not something with a name"),
         }
         editor.set_shape(shape);
@@ -1188,5 +1300,237 @@ mod tests {
         editor.undo();
         assert_eq!(editor.selected().unwrap().notes, "");
         assert_eq!(kinds(&editor).len(), 2);
+    }
+
+    /// A rectangle, with points close enough together to have straight sides.
+    fn outline(min: Point, max: Point) -> Vec<Point> {
+        let corners = [min, [max[0], min[1]], max, [min[0], max[1]]];
+        (0..40)
+            .map(|i| {
+                let (a, b, t) = (
+                    corners[i / 10],
+                    corners[(i / 10 + 1) % 4],
+                    (i % 10) as f32 / 10.0,
+                );
+                std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+            })
+            .collect()
+    }
+
+    /// Land from 0 to 1000 each way.
+    fn mainland() -> Document {
+        let mut map = Document::default();
+        map.add(Shape::Land, &outline([0.0, 0.0], [1000.0, 1000.0]), 0.0);
+        map
+    }
+
+    fn pick(editor: &mut Editor, p: Point) -> Option<ObjectId> {
+        editor.select(None);
+        editor.click(p, 1.0);
+        editor.selected().map(|o| o.id)
+    }
+
+    fn color(editor: &Editor) -> CountryColor {
+        match editor.selected().unwrap().shape {
+            Shape::Country { color, .. } => color,
+            _ => panic!("not a country"),
+        }
+    }
+
+    #[test]
+    fn countries_are_drawn() {
+        let mut editor = Editor::default();
+        let mut colors = Vec::new();
+        for _ in 0..8 {
+            draw(&mut editor, Kind::Country, &SQUARE);
+            assert_eq!(editor.selected().unwrap().kind(), Kind::Country);
+            assert!(editor.take_naming());
+            assert!(!colors.contains(&color(&editor)));
+            colors.push(color(&editor));
+        }
+        editor.undo();
+        assert_eq!(kinds(&editor).len(), 7);
+
+        let mut editor = Editor::default();
+        editor.set_tool(Tool::Draw(Kind::Country));
+        stroke(&mut editor, &[[0.0, 0.0], [7.0, 0.0], [7.0, 7.0]]);
+        editor.press([0.0, 0.0], 1.0);
+        editor.drag([300.0, 0.0], 1.0);
+        editor.drag([300.0, 300.0], 1.0);
+        editor.cancel();
+        editor.release(1.0);
+        assert!(kinds(&editor).is_empty() && !editor.is_naming());
+        assert!(!editor.document().is_unsaved());
+    }
+
+    #[test]
+    fn countries_are_selected_by_their_land() {
+        let mut map = mainland();
+        let land = map.objects()[0].id;
+        let back = map.add_country(&outline([-300.0, 100.0], [600.0, 900.0]), 0.0);
+        let front = map.add_country(&outline([400.0, 100.0], [900.0, 900.0]), 0.0);
+        let forest = map.add(Shape::Forest, &outline([100.0, 200.0], [300.0, 400.0]), 0.0);
+        let lake = map.add(Shape::Lake, &outline([100.0, 500.0], [300.0, 800.0]), 0.0);
+        let river = map.add(Shape::River, &[[500.0, 200.0], [700.0, 200.0]], 0.0);
+        let style = RoadStyle::Road;
+        let road = map.add(
+            Shape::Road { style },
+            &[[500.0, 300.0], [700.0, 300.0]],
+            0.0,
+        );
+        let woods = map.add(Shape::Forest, &outline([850.0, 400.0], [950.0, 600.0]), 0.0);
+        let mut editor = Editor::new(map);
+        let town = named(&mut editor, Style::Town, [700.0, 600.0], "");
+        for (p, expected) in [
+            // Bare land, also where the countries overlap.
+            ([50.0, 450.0], Some(back)),
+            ([750.0, 450.0], Some(front)),
+            ([500.0, 450.0], Some(front)),
+            ([950.0, 800.0], Some(land)),
+            // Things on the land.
+            ([200.0, 300.0], Some(forest)),
+            ([200.0, 650.0], Some(lake)),
+            ([600.0, 200.0], Some(river)),
+            ([600.0, 300.0], Some(road)),
+            ([700.0, 590.0], Some(town)),
+            // The coast.
+            ([4.0, 450.0], Some(land)),
+            ([-4.0, 450.0], Some(land)),
+            // The sea, both inside the outline and on it.
+            ([-150.0, 450.0], None),
+            ([-300.0, 450.0], None),
+            // A border in a forest, beside it, and one hidden by the front country.
+            ([904.0, 500.0], Some(front)),
+            ([920.0, 500.0], Some(woods)),
+            ([600.0, 450.0], Some(front)),
+            // A border with the other country beyond it.
+            ([397.0, 450.0], Some(front)),
+            ([200.0, 103.0], Some(back)),
+        ] {
+            assert_eq!(pick(&mut editor, p), expected, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn countries_are_selected_by_their_names() {
+        let mut editor = Editor::new(mainland());
+        let id = draw(&mut editor, Kind::Country, &SQUARE);
+        rename(&mut editor, "Oz");
+        editor.finish_change();
+        let p = letter(&editor, id);
+        draw(&mut editor, Kind::Forest, &SQUARE);
+        assert_eq!(pick(&mut editor, p), Some(id));
+    }
+
+    #[test]
+    fn countries_can_be_changed_with_the_mouse() {
+        let mut editor = Editor::new(mainland());
+        let id = draw(&mut editor, Kind::Country, &SQUARE);
+        rename(&mut editor, "Far Oz");
+        editor.finish_change();
+        let name = |editor: &Editor| editor.document().get(id).unwrap().lettering()[0].origin;
+        let points = |editor: &Editor| editor.document().get(id).unwrap().map_points();
+        let before = editor.selected().unwrap().clone();
+        let (old_name, old_points) = (name(&editor), points(&editor));
+        let drag = |editor: &mut Editor, from: Point, by: Point| {
+            assert!(editor.press(from, 1.0));
+            for k in 1..=10 {
+                let t = k as f32 / 10.0;
+                editor.drag([from[0] + by[0] * t, from[1] + by[1] * t], 1.0);
+            }
+            editor.release(1.0);
+        };
+        let near = |a: Point, b: Point, by: Point| distance(a, [b[0] + by[0], b[1] + by[1]]) < 0.1;
+
+        // The name, by a letter or by the space between its words.
+        let letters = before.lettering();
+        let gap = (3..letters.len())
+            .map(|i| {
+                [
+                    (letters[i - 1].corners()[1][0] + letters[i].origin[0]) / 2.0,
+                    letters[i].origin[1] - 5.0,
+                ]
+            })
+            .next()
+            .unwrap();
+        for p in [letter(&editor, id), gap] {
+            drag(&mut editor, p, [-20.0, 60.0]);
+            assert!(near(name(&editor), old_name, [-20.0, 60.0]));
+            assert_eq!(points(&editor), old_points);
+            editor.undo();
+            assert_eq!(editor.selected(), Some(&before));
+        }
+        // All of it.
+        drag(&mut editor, [300.0, 450.0], [50.0, 30.0]);
+        assert!(near(name(&editor), old_name, [50.0, 30.0]));
+        let moved = points(&editor);
+        assert!(
+            moved
+                .iter()
+                .zip(&old_points)
+                .all(|(a, b)| near(*a, *b, [50.0, 30.0]))
+        );
+        assert!(editor.document().objects()[0] == mainland().objects()[0]);
+        editor.undo();
+        // A point.
+        drag(&mut editor, old_points[1], [40.0, -40.0]);
+        assert!(near(points(&editor)[1], old_points[1], [40.0, -40.0]));
+        assert!(near(name(&editor), old_name, [0.0, 0.0]));
+        editor.undo();
+        assert_eq!(editor.selected(), Some(&before));
+
+        for _ in 0..4 {
+            let p = points(&editor)[0];
+            editor.right_click(p, 1.0);
+        }
+        assert_eq!(points(&editor).len(), 3);
+        let count = kinds(&editor).len();
+        editor.delete_selected();
+        assert_eq!(kinds(&editor).len(), count - 1);
+        editor.undo();
+        assert_eq!(points(&editor).len(), 3);
+    }
+
+    #[test]
+    fn changes_to_countries_are_one_step() {
+        let mut editor = Editor::default();
+        let first = draw(&mut editor, Kind::Country, &SQUARE);
+        editor.set_notes("Old kingdom".to_owned());
+        editor.finish_change();
+        draw(&mut editor, Kind::Country, &SQUARE);
+        editor.select(Some(first));
+        let before = editor.document().objects().to_vec();
+        let changes: [fn(&mut Editor); 4] = [
+            |e| {
+                rename(e, "O");
+                rename(e, "Oz");
+                e.finish_change();
+            },
+            |e| {
+                for new in [30.0, 50.0] {
+                    let mut shape = e.selected().unwrap().shape.clone();
+                    if let Shape::Country { size, .. } = &mut shape {
+                        *size = new;
+                    }
+                    e.set_shape(shape);
+                }
+                e.finish_change();
+            },
+            |e| e.set_color(CountryColor::Gray),
+            |e| e.bring_to_front(),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            change(&mut editor);
+            assert_ne!(editor.document().objects(), before, "{i}");
+            let object = editor.selected().unwrap();
+            assert_eq!((object.id, &*object.notes), (first, "Old kingdom"));
+            assert_eq!(object.points, before[0].points);
+            editor.undo();
+            assert_eq!(editor.document().objects(), before, "{i}");
+        }
+        assert!(editor.can_bring_to_front());
+        editor.bring_to_front();
+        assert!(!editor.can_bring_to_front());
+        assert_eq!(pick(&mut editor, [300.0, 300.0]), None, "it has no land");
     }
 }

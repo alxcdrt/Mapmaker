@@ -33,6 +33,7 @@ pub enum Kind {
     Road,
     Mountains,
     Hills,
+    Country,
 }
 
 impl Kind {
@@ -47,12 +48,13 @@ impl Kind {
             Kind::Road => "Road",
             Kind::Mountains => "Mountains",
             Kind::Hills => "Hills",
+            Kind::Country => "Country",
         }
     }
 
     /// Whether the points form an outline rather than a line.
     pub fn is_area(self) -> bool {
-        matches!(self, Kind::Land | Kind::Lake) || self.spacing().is_some()
+        matches!(self, Kind::Land | Kind::Lake | Kind::Country) || self.spacing().is_some()
     }
 
     /// Distance between the symbols that fill areas of this kind.
@@ -68,6 +70,7 @@ impl Kind {
     pub fn minimum_points(self) -> usize {
         match self {
             Kind::Land | Kind::Lake | Kind::Forest | Kind::Mountains | Kind::Hills => 3,
+            Kind::Country => 3,
             Kind::River | Kind::Label | Kind::Road => 2,
             Kind::Place => 1,
         }
@@ -80,6 +83,7 @@ impl Kind {
             Kind::Lake => 0.6,
             Kind::River => 0.45,
             Kind::Road => 0.25,
+            Kind::Country => 0.4,
             Kind::Forest | Kind::Label | Kind::Place | Kind::Mountains | Kind::Hills => 0.0,
         }
     }
@@ -110,6 +114,56 @@ pub enum Shape {
     },
     Mountains,
     Hills,
+    Country {
+        name: String,
+        /// From the anchor to the middle of the name's baseline.
+        name_offset: Point,
+        /// Height of the name's font, in map units.
+        size: f32,
+        color: CountryColor,
+    },
+}
+
+/// Sizes of labels and countries' names, in map units.
+pub const LABEL_SIZES: std::ops::RangeInclusive<f32> = 16.0..=160.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CountryColor {
+    Red,
+    Green,
+    Yellow,
+    Violet,
+    Teal,
+    Orange,
+    Blue,
+    Gray,
+}
+
+impl CountryColor {
+    pub const ALL: [CountryColor; 8] = [
+        CountryColor::Red,
+        CountryColor::Green,
+        CountryColor::Yellow,
+        CountryColor::Violet,
+        CountryColor::Teal,
+        CountryColor::Orange,
+        CountryColor::Blue,
+        CountryColor::Gray,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CountryColor::Red => "Red",
+            CountryColor::Green => "Green",
+            CountryColor::Yellow => "Yellow",
+            CountryColor::Violet => "Violet",
+            CountryColor::Teal => "Teal",
+            CountryColor::Orange => "Orange",
+            CountryColor::Blue => "Blue",
+            CountryColor::Gray => "Gray",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +298,7 @@ impl Object {
             Shape::Road { .. } => Kind::Road,
             Shape::Mountains => Kind::Mountains,
             Shape::Hills => Kind::Hills,
+            Shape::Country { .. } => Kind::Country,
         }
     }
 
@@ -308,7 +363,7 @@ impl Object {
         }
     }
 
-    /// The letters of a label or of a place's name.
+    /// The letters of a label or of the name of a place or country.
     pub fn lettering(&self) -> Vec<PlacedGlyph> {
         match &self.shape {
             Shape::Label {
@@ -321,6 +376,16 @@ impl Object {
                 name,
                 name_offset,
             } => label::layout_straight(name, self.to_map(*name_offset), style.text_size()),
+            Shape::Country {
+                name,
+                name_offset,
+                size,
+                ..
+            } => {
+                // Text is centered on its path and continues past it.
+                let [x, y] = self.to_map(*name_offset);
+                label::layout(name, &[[x - 1.0, y], [x + 1.0, y]], *size, size * 0.3)
+            }
             _ => Vec::new(),
         }
     }
@@ -432,6 +497,45 @@ impl Document {
         object.roughness = object.kind().roughness() * fineness;
         self.change().push(Arc::new(object));
         id
+    }
+
+    /// Adds a country without a name yet, in the least used color.
+    pub fn add_country(&mut self, points: &[Point], fineness: f32) -> ObjectId {
+        let used = |color: CountryColor| {
+            let same =
+                |o: &&Arc<Object>| matches!(o.shape, Shape::Country { color: c, .. } if c == color);
+            self.objects().iter().filter(same).count()
+        };
+        let color = CountryColor::ALL
+            .into_iter()
+            .min_by_key(|&color| used(color))
+            .unwrap_or(CountryColor::Red);
+        let ends = |k: usize| {
+            points.iter().fold((f32::MAX, f32::MIN), |(min, max), p| {
+                (min.min(p[k]), max.max(p[k]))
+            })
+        };
+        let ((left, right), (top, bottom)) = (ends(0), ends(1));
+        let size = ((right - left) * 0.08).clamp(*LABEL_SIZES.start(), *LABEL_SIZES.end());
+        let shape = Shape::Country {
+            name: String::new(),
+            name_offset: [
+                (left + right) / 2.0 - points[0][0],
+                (top + bottom) / 2.0 + size * 0.25 - points[0][1],
+            ],
+            size,
+            color,
+        };
+        self.add(shape, points, fineness)
+    }
+
+    /// Puts an object after all others.
+    pub fn bring_to_front(&mut self, id: ObjectId) {
+        let objects = self.change();
+        if let Some(index) = objects.iter().position(|o| o.id == id) {
+            let object = objects.remove(index);
+            objects.push(object);
+        }
     }
 
     /// Replaces the object that has the same ID.
@@ -716,6 +820,70 @@ impl Document {
         for (style, points) in roads {
             map.add(Shape::Road { style }, points, 1.0);
         }
+        let countries: [(&str, f32, Point, &[Point]); 3] = [
+            (
+                "Valdren",
+                58.0,
+                [715.0, 690.0],
+                &[
+                    [300.0, 180.0],
+                    [980.0, 170.0],
+                    [1080.0, 280.0],
+                    [1040.0, 470.0],
+                    [930.0, 640.0],
+                    [1000.0, 800.0],
+                    [960.0, 980.0],
+                    [1010.0, 1250.0],
+                    [400.0, 1250.0],
+                    [250.0, 700.0],
+                ],
+            ),
+            (
+                "Ostmere",
+                46.0,
+                [1480.0, 530.0],
+                &[
+                    [1000.0, 120.0],
+                    [1700.0, 180.0],
+                    [1750.0, 600.0],
+                    [1560.0, 640.0],
+                    [1380.0, 560.0],
+                    [1200.0, 650.0],
+                    [900.0, 660.0],
+                    [880.0, 400.0],
+                ],
+            ),
+            (
+                "Thale",
+                46.0,
+                [1125.0, 765.0],
+                &[
+                    [880.0, 560.0],
+                    [1200.0, 560.0],
+                    [1500.0, 540.0],
+                    [1760.0, 600.0],
+                    [1760.0, 1200.0],
+                    [1000.0, 1260.0],
+                    [900.0, 900.0],
+                ],
+            ),
+        ];
+        // The first is in front, as countries claim land from the front.
+        for (text, height, [x, y], points) in countries.into_iter().rev() {
+            let id = map.add_country(points, 1.0);
+            let mut country = map.get(id).expect("just added").as_ref().clone();
+            let offset = country.from_map([x, y]);
+            if let Shape::Country {
+                name,
+                name_offset,
+                size,
+                ..
+            } = &mut country.shape
+            {
+                (*name, *name_offset, *size) = (text.to_owned(), offset, height);
+            }
+            map.replace(country);
+        }
         map.mark_saved();
         map.undo.clear();
         map
@@ -743,6 +911,15 @@ impl Document {
             ];
             let text = format!("Number {i}");
             let (shape, radius) = match i % 9 {
+                4 if i % 18 == 13 => (
+                    Shape::Country {
+                        name: text,
+                        name_offset: [0.0; 2],
+                        size: 40.0,
+                        color: CountryColor::ALL[i / 18 % 8],
+                    },
+                    cell * 3.0,
+                ),
                 0 => (Shape::Land, cell * 0.45),
                 1 => (Shape::Lake, cell * 0.3),
                 2 => (Shape::River, cell * 0.45),
@@ -813,6 +990,7 @@ mod tests {
             Kind::Road,
             Kind::Mountains,
             Kind::Hills,
+            Kind::Country,
         ] {
             assert!(map.objects().iter().any(|o| o.kind() == kind), "{kind:?}");
         }
@@ -895,6 +1073,50 @@ mod tests {
             assert!(kept.len() > 10 && kept.iter().all(|s| after.contains(s)));
             assert!(kept.iter().any(|s| s.variant % 3 != kept[0].variant % 3));
         }
+    }
+
+    #[test]
+    fn countries_have_names_and_colors() {
+        let mut map = Document::default();
+        let mut colors = Vec::new();
+        for _ in 0..CountryColor::ALL.len() {
+            let id = map.add_country(&TRIANGLE, 1.0);
+            let mut country = map.get(id).unwrap().as_ref().clone();
+            assert!(country.kind().is_area() && country.lettering().is_empty());
+            let Shape::Country {
+                name, size, color, ..
+            } = &mut country.shape
+            else {
+                panic!("not a country")
+            };
+            assert!(LABEL_SIZES.contains(size));
+            assert!(!colors.contains(color));
+            colors.push(*color);
+            *name = "nnnnn".to_owned();
+            // The name is in the middle.
+            let letters = country.lettering();
+            let middle = letters[2].origin[0] + letters[2].advance / 2.0;
+            assert!((middle - 50.0).abs() < 1.0, "{middle}");
+        }
+        // Then colors are used again, the rarest first.
+        map.remove(map.objects()[3].id);
+        let id = map.add_country(&TRIANGLE, 1.0);
+        let shape = &map.get(id).unwrap().shape;
+        assert!(matches!(shape, Shape::Country { color, .. } if *color == colors[3]));
+    }
+
+    #[test]
+    fn objects_can_be_brought_to_the_front() {
+        let mut map = Document::default();
+        let ids = [add(&mut map), add(&mut map), add(&mut map)];
+        let order = |map: &Document| map.objects().iter().map(|o| o.id).collect::<Vec<_>>();
+        map.bring_to_front(ids[0]);
+        map.commit();
+        assert_eq!(order(&map), [ids[1], ids[2], ids[0]]);
+        map.undo();
+        assert_eq!(order(&map), ids);
+        map.redo();
+        assert_eq!(order(&map), [ids[1], ids[2], ids[0]]);
     }
 
     #[test]

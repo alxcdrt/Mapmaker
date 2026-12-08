@@ -57,6 +57,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut native = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         multisampling: gpu::SAMPLES as u16,
+        // Matches `gpu::STENCIL_FORMAT`.
+        stencil_buffer: 8,
         viewport: egui::ViewportBuilder::default()
             .with_title("Mapmaker")
             .with_inner_size([1400.0, 900.0]),

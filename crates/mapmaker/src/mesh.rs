@@ -8,7 +8,7 @@ use lyon::tessellation::{
     StrokeTessellator, StrokeVertex, VertexBuffers,
 };
 use map_core::Point;
-use map_core::document::{Kind, Object, ObjectId, RoadStyle, Shape};
+use map_core::document::{CountryColor, Kind, Object, ObjectId, RoadStyle, Shape};
 use map_core::geometry::{self, Bridge, Symbol, contains, noise, ribbon, river_widths, smooth};
 use map_core::label::{self, Segment};
 use std::collections::HashMap;
@@ -31,6 +31,9 @@ const ROAD_WIDTH: f32 = 8.0;
 /// Lengths of a trail's dashes and of the gaps between them.
 const TRAIL_DASH: usize = 9;
 const TRAIL_GAP: usize = 6;
+/// Lengths of a border's long and short dashes, and of the gaps between them.
+const BORDER_DASHES: [usize; 2] = [16, 3];
+const BORDER_GAP: usize = 6;
 /// Width of the edge around letters, for a font size of 1.
 const LETTER_EDGE: f32 = 0.1;
 /// Largest error of tessellated curves, in map units: below a quarter pixel in
@@ -53,6 +56,8 @@ pub enum Layer {
     RoadSurfaces,
     Trails,
     Bridges,
+    CountryBorder,
+    CountryWash,
     Places,
     LetterEdges,
     Letters,
@@ -164,6 +169,7 @@ impl Part {
             Shape::River => part.add_river(),
             Shape::Forest | Shape::Mountains | Shape::Hills => part.add_symbols(),
             Shape::Road { style } => part.add_road(*style),
+            Shape::Country { color, .. } => part.add_country(*color),
             Shape::Place { style, .. } => {
                 let at = object.anchor;
                 part.layer(Layer::Places, |mesh, _| symbols::draw(mesh, *style, at));
@@ -245,6 +251,26 @@ impl Part {
         });
         self.layer(Layer::RiverWater, |mesh, line| {
             mesh.triangles(&ribbon(line, &widths, false), WATER)
+        });
+    }
+
+    /// A border and a wash. Drawing limits them to land.
+    fn add_country(&mut self, color: CountryColor) {
+        self.layer(Layer::CountryBorder, |mesh, line| {
+            let mut start = 0;
+            for length in BORDER_DASHES.into_iter().cycle() {
+                // Once around, to the first point again.
+                let end = (start + length).min(line.len());
+                let dash: Vec<Point> = (start..=end).map(|i| line[i % line.len()]).collect();
+                mesh.triangles(&ribbon(&dash, &vec![3.4; dash.len()], false), INK);
+                start = end + BORDER_GAP;
+                if start >= line.len() {
+                    break;
+                }
+            }
+        });
+        self.layer(Layer::CountryWash, |mesh, line| {
+            mesh.fill(&polygon(line), wash(color))
         });
     }
 
@@ -358,6 +384,15 @@ pub struct MapMesh {
 }
 
 impl MapMesh {
+    /// Brings the triangles up to date, and returns whether the map looks different.
+    pub fn refresh(&mut self, objects: &[Arc<Object>]) -> bool {
+        let order =
+            |mesh: &Self| -> Vec<ObjectId> { mesh.parts.iter().map(|p| p.object.id).collect() };
+        let before = order(self);
+        let changed = self.update(objects);
+        !changed.is_empty() || before != order(self)
+    }
+
     /// Brings the triangles up to date, and returns which objects changed.
     pub fn update(&mut self, objects: &[Arc<Object>]) -> Vec<ObjectId> {
         let old: HashMap<ObjectId, Arc<Part>> =
@@ -435,6 +470,21 @@ fn classify(line: &[Point], test: impl Fn(Point) -> bool) -> Vec<bool> {
 
 fn overlap(a: [Point; 2], b: [Point; 2]) -> bool {
     (0..2).all(|k| a[0][k] <= b[1][k] && b[0][k] <= a[1][k])
+}
+
+/// What a country's color multiplies the map by.
+pub fn wash(color: CountryColor) -> Color {
+    let [r, g, b] = match color {
+        CountryColor::Red => [249, 202, 190],
+        CountryColor::Green => [206, 230, 178],
+        CountryColor::Yellow => [255, 246, 172],
+        CountryColor::Violet => [224, 200, 232],
+        CountryColor::Teal => [180, 226, 214],
+        CountryColor::Orange => [255, 214, 160],
+        CountryColor::Blue => [158, 188, 246],
+        CountryColor::Gray => [206, 204, 206],
+    };
+    [r, g, b, 255]
 }
 
 pub fn polygon(points: &[Point]) -> Path {
@@ -551,6 +601,20 @@ mod tests {
         assert_eq!(forest, [id_of(&map, Kind::Forest)]);
         assert_eq!(land, [id_of(&map, Kind::Land), id_of(&map, Kind::River)]);
         assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn a_new_order_is_noticed() {
+        let mut map = Document::demo();
+        let mut mesh = MapMesh::default();
+        assert!(mesh.refresh(map.objects()));
+        assert!(!mesh.refresh(map.objects()));
+        let countries = map.objects().iter().filter(|o| o.kind() == Kind::Country);
+        let id = { countries }.next().unwrap().id;
+        map.bring_to_front(id);
+        assert!(mesh.refresh(map.objects()));
+        map.remove(id);
+        assert!(mesh.refresh(map.objects()));
     }
 
     const LINE: [Point; 2] = [[500.0, 700.0], [1500.0, 700.0]];

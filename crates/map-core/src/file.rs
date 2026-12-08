@@ -9,8 +9,8 @@ use std::path::Path;
 
 pub const EXTENSION: &str = "mapmaker";
 /// 1: land, lakes, rivers, forests and labels. 2: places.
-/// 3: roads, mountains and hills.
-const VERSION: u32 = 3;
+/// 3: roads, mountains and hills. 4: countries.
+const VERSION: u32 = 4;
 /// Map positions beyond this are surely a mistake.
 const FARTHEST: f32 = 1e6;
 
@@ -81,9 +81,17 @@ fn decode(text: &str) -> Result<Document, LoadError> {
         let sensible = |v: &f32| v.is_finite() && v.abs() <= FARTHEST;
         let mut numbers = object.points.iter().flatten().chain(&object.anchor);
         let lettering = match object.shape {
-            Shape::Label { size, tracking, .. } => [size, tracking],
-            Shape::Place { name_offset, .. } => name_offset,
-            _ => [0.0; 2],
+            Shape::Label { size, tracking, .. } => [size, tracking, 0.0],
+            Shape::Place {
+                name_offset: [x, y],
+                ..
+            } => [x, y, 0.0],
+            Shape::Country {
+                name_offset: [x, y],
+                size,
+                ..
+            } => [x, y, size],
+            _ => [0.0; 3],
         };
         if !numbers.all(sensible) || !sensible(&object.roughness) || !lettering.iter().all(sensible)
         {
@@ -198,7 +206,7 @@ mod tests {
     fn bad_files_are_refused() {
         assert!(matches!(decode("hello"), Err(LoadError::NotAMap)));
         assert!(matches!(decode("{}"), Err(LoadError::NotAMap)));
-        let newer = r#"{"version": 4, "something": "new"}"#;
+        let newer = r#"{"version": 5, "something": "new"}"#;
         assert!(matches!(decode(newer), Err(LoadError::Newer)));
 
         let good = encode(&Document::demo()).unwrap();
@@ -210,7 +218,7 @@ mod tests {
         };
         let is_damaged = |result| matches!(result, Err(LoadError::Damaged(_)));
         assert!(is_damaged(replaced("\"id\": 2", "\"id\": 1")));
-        assert!(is_damaged(replaced("\"next_id\": 22", "\"next_id\": 21")));
+        assert!(is_damaged(replaced("\"next_id\": 25", "\"next_id\": 24")));
         assert!(is_damaged(replaced(
             "\"kind\": \"lake\"",
             "\"kind\": \"volcano\""
@@ -226,6 +234,19 @@ mod tests {
             "\"style\": \"trail\"",
             "\"style\": \"rail\""
         )));
+
+        let mut country = Document::default();
+        country.add_country(&[[0.0, 0.0], [9.0, 0.0], [0.0, 9.0]], 1.0);
+        let country = encode(&country).unwrap();
+        assert!(decode(&country).is_ok());
+        for (from, to) in [
+            ("\"red\"", "\"plaid\""),
+            ("\"size\": 16.0", "\"size\": 1e30"),
+            ("\"name_offset\"", "\"offset\""),
+        ] {
+            assert!(country.contains(from), "{from}");
+            assert!(is_damaged(decode(&country.replacen(from, to, 1))));
+        }
 
         // A place with two points.
         let demo = Document::demo();
@@ -276,6 +297,35 @@ mod tests {
         }
         let again = decode(&encode(&map).unwrap()).unwrap();
         assert_eq!(again.objects(), map.objects());
+    }
+
+    #[test]
+    fn maps_from_version_3_open() {
+        let text = include_str!("../tests/data/version-3.mapmaker");
+        assert!(text.contains("\"version\": 3"));
+        let map = decode(text).unwrap();
+        let ids: Vec<u64> = map.objects().iter().map(|o| o.id.0).collect();
+        assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+        assert_eq!(map.next_id(), 22);
+        assert_eq!(map.objects()[18].notes, "The Queen's Road\nPaved");
+        let demo = Document::demo();
+        for (old, new) in map.objects().iter().zip(demo.objects()) {
+            assert!(old.looks_like(new), "{:?}", old.id);
+        }
+        let again = decode(&encode(&map).unwrap()).unwrap();
+        assert_eq!(again.objects(), map.objects());
+    }
+
+    #[test]
+    fn countries_keep_their_order() {
+        let mut map = Document::default();
+        let points = [[0.0, 0.0], [90.0, 0.0], [0.0, 90.0]];
+        let first = map.add_country(&points, 1.0);
+        map.add_country(&points, 1.0);
+        map.bring_to_front(first);
+        let again = decode(&encode(&map).unwrap()).unwrap();
+        assert_eq!(again.objects(), map.objects());
+        assert_eq!(again.objects()[1].id, first);
     }
 
     #[test]

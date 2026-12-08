@@ -52,3 +52,9 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         + noise(in.map / vec2<f32>(9.0, 3.5)) * 0.03;
     return vec4<f32>(in.color.rgb * paper, 1.0);
 }
+
+// Multiplies what is already drawn, like watercolor over ink.
+@fragment
+fn fs_wash(in: Varyings) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color.rgb, 1.0);
+}

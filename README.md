@@ -20,6 +20,7 @@ Choose a tool, then drag to draw or click to add a place. Areas close by themsel
 | Mountains | M | An outline, filled with mountains |
 | Hills | H | An outline, filled with hills |
 | Road | D | A line; make it a trail in the panel on the right |
+| Country | B | An outline; only land inside it counts, so cross the sea freely |
 | City | C | A place: click where it is |
 | Town | T | A place: click where it is |
 | Point of Interest | P | A place: click where it is, then choose its symbol in the panel on the right |
@@ -27,7 +28,9 @@ Choose a tool, then drag to draw or click to add a place. Areas close by themsel
 
 Bridges appear by themselves where roads cross rivers. Trees, mountains and hills make way for roads and trails.
 
-After adding a place or label, type its name. Press Enter or click the map when you are done.
+Countries share no land: where they overlap, the one in front has it. New countries are in front; use **Bring to Front** in the panel on the right to change that. To select land that a country covers, click its coast.
+
+After adding a place, label or country, type its name. Press Enter or click the map when you are done.
 
 ## Changing objects
 
@@ -42,8 +45,8 @@ With the Select tool, click an object to select it. Then:
 | Delete it | Delete |
 | Write notes about it | Use the panel on the right |
 | Swap a river's source and mouth, or turn a label around | **Reverse** in the panel on the right |
-| Move a place's name | Select the place, then drag its name |
-| Change a name, symbol, text size or letter spacing | Use the panel on the right |
+| Move the name of a place or country | Select the place or country, then drag its name |
+| Change a name, symbol, color, text size or letter spacing | Use the panel on the right |
 
 Escape abandons what you are drawing or moving, or else deselects. Undo with Ctrl+Z and redo with Ctrl+Y or Ctrl+Shift+Z.
 

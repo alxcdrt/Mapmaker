@@ -1,6 +1,6 @@
 //! Saves the map as an image.
 
-use crate::gpu::{GpuMap, MapPainter, SAMPLES};
+use crate::gpu::{GpuMap, MapPainter, SAMPLES, STENCIL_FORMAT};
 use eframe::wgpu;
 use map_core::view::View;
 use std::error::Error;
@@ -68,20 +68,26 @@ fn render_tile(
         height,
         depth_or_array_layers: 1,
     };
-    let texture = |samples, usage| {
+    let texture = |format, samples, usage| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("export"),
             size: extent,
             mip_level_count: 1,
             sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
+            format,
             usage,
             view_formats: &[],
         })
     };
-    let drawn = texture(SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let drawn = texture(FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let stencil = texture(
+        STENCIL_FORMAT,
+        SAMPLES,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
     let resolved = texture(
+        FORMAT,
         1,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
@@ -106,6 +112,14 @@ fn render_tile(
                     store: wgpu::StoreOp::Discard,
                 },
             })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &stencil.create_view(&Default::default()),
+                depth_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+            }),
             ..Default::default()
         });
         painter.draw(map, &mut pass);
@@ -155,7 +169,7 @@ mod tests {
     use crate::gpu::GpuMeshes;
     use crate::mesh::MapMesh;
     use map_core::Point;
-    use map_core::document::{Document, MAP_SIZE, RoadStyle, Shape, Style};
+    use map_core::document::{CountryColor, Document, MAP_SIZE, RoadStyle, Shape, Style};
     use std::sync::LazyLock;
 
     /// Shared, because some drivers hang when several are opened at once.
@@ -355,6 +369,186 @@ mod tests {
         assert!(map(&[mountain.clone(), behind.clone()]) == alone);
         assert!(map(&[behind, mountain.clone()]) == alone);
         assert!(map(&[mountain, (Shape::Forest, 702.0)]) != alone);
+    }
+
+    /// Enough points that smoothing keeps the sides straight.
+    fn rectangle(min: Point, max: Point) -> Vec<Point> {
+        let corners = [min, [max[0], min[1]], max, [min[0], max[1]]];
+        (0..80)
+            .map(|i| {
+                let (a, b) = (corners[i / 20], corners[(i / 20 + 1) % 4]);
+                let t = (i % 20) as f32 / 20.0;
+                std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+            })
+            .collect()
+    }
+
+    fn country(map: &mut Document, outline: &[Point], color: CountryColor) {
+        let id = map.add_country(outline, 0.0);
+        let mut object = map.get(id).unwrap().as_ref().clone();
+        if let Shape::Country { color: c, .. } = &mut object.shape {
+            *c = color;
+        }
+        map.replace(object);
+    }
+
+    fn rgb(image: &Image, x: usize, y: usize) -> [u8; 3] {
+        let start = (y * image.size[0] as usize + x) * 3;
+        std::array::from_fn(|k| image.rgb[start + k])
+    }
+
+    /// Whether one color is another multiplied by a country's color.
+    fn is_washed(plain: [u8; 3], now: [u8; 3], color: CountryColor) -> bool {
+        let wash = crate::mesh::wash(color);
+        (0..3).all(|k| {
+            let expected = plain[k] as f32 * wash[k] as f32 / 255.0;
+            (expected - now[k] as f32).abs() <= 2.0
+        })
+    }
+
+    #[test]
+    fn countries_color_only_their_land() {
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([1000.0, 700.0], 400.0), 0.0);
+        map.add(Shape::Lake, &circle([1000.0, 600.0], 60.0), 0.0);
+        map.add(Shape::River, &[[900.0, 500.0], [900.0, 1250.0]], 0.0);
+        let plain = draw(&map, PAPER, 1);
+        // From beyond the coast on the left to the middle of the land.
+        country(
+            &mut map,
+            &rectangle([300.0, 200.0], [1100.0, 1300.0]),
+            CountryColor::Red,
+        );
+        let washed = draw(&map, PAPER, 1);
+        for (x, y) in [(800, 700), (950, 750), (700, 720)] {
+            let (before, after) = (rgb(&plain, x, y), rgb(&washed, x, y));
+            assert!(is_washed(before, after, CountryColor::Red), "{x} {y}");
+        }
+        // Sea, lake, river and other land keep their color.
+        for (x, y) in [(400, 700), (500, 500), (1000, 600), (900, 900), (1200, 700)] {
+            assert_eq!(rgb(&plain, x, y), rgb(&washed, x, y), "{x} {y}");
+        }
+        // The coast's ink stays dark.
+        let coast = |image: &Image| (580..620).map(|x| red(image, x, 700)).min().unwrap();
+        assert!(coast(&plain) < 100 && coast(&washed) <= coast(&plain));
+    }
+
+    #[test]
+    fn the_front_country_has_shared_land() {
+        let mut plain = Document::default();
+        plain.add(Shape::Land, &circle([1000.0, 700.0], 600.0), 0.0);
+        let before = draw(&plain, PAPER, 1);
+        let map = |first_in_front: bool| {
+            let mut map = Document::default();
+            map.add(Shape::Land, &circle([1000.0, 700.0], 600.0), 0.0);
+            let left = rectangle([700.0, 400.0], [1300.0, 1000.0]);
+            country(&mut map, &left, CountryColor::Green);
+            let first = map.objects()[1].id;
+            let right = rectangle([900.0, 400.0], [1500.0, 1000.0]);
+            country(&mut map, &right, CountryColor::Violet);
+            if first_in_front {
+                map.bring_to_front(first);
+            }
+            draw(&map, PAPER, 1)
+        };
+        for (first_in_front, front, hidden, shown) in [
+            (false, CountryColor::Violet, 1300, 900),
+            (true, CountryColor::Green, 900, 1300),
+        ] {
+            let image = map(first_in_front);
+            let (plain, washed) = (rgb(&before, 1100, 700), rgb(&image, 1100, 700));
+            assert!(is_washed(plain, washed, front));
+            // Borders around it, but not the one behind it.
+            let darkest = |x: usize| {
+                (550..850)
+                    .flat_map(|y| (x - 4..x + 4).map(move |x| (x, y)))
+                    .map(|(x, y)| red(&image, x, y))
+                    .min()
+                    .unwrap()
+            };
+            assert!(darkest(shown) < 90, "{}", darkest(shown));
+            assert!(darkest(hidden) > 120, "{}", darkest(hidden));
+        }
+    }
+
+    #[test]
+    fn borders_are_only_on_land() {
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([1000.0, 700.0], 400.0), 0.0);
+        let plain = draw(&map, PAPER, 1);
+        country(
+            &mut map,
+            &rectangle([300.0, 200.0], [1000.0, 1300.0]),
+            CountryColor::Red,
+        );
+        let image = draw(&map, PAPER, 1);
+        // Nothing has changed at sea.
+        for y in (0..1400).step_by(3) {
+            for x in (0..2000).step_by(3) {
+                if map_core::geometry::distance([x as f32, y as f32], [1000.0, 700.0]) > 430.0 {
+                    assert_eq!(rgb(&plain, x, y), rgb(&image, x, y), "{x} {y}");
+                }
+            }
+        }
+        // The border inland has dashes and gaps.
+        let column: Vec<u8> = (500..900)
+            .map(|y| (990..1010).map(|x| red(&image, x, y)).min().unwrap())
+            .collect();
+        let dark = column.iter().filter(|&&v| v < 90).count();
+        assert!(dark > 150 && dark < 350, "{dark}");
+    }
+
+    #[test]
+    fn country_names_are_in_front_and_not_colored() {
+        let outline = rectangle([700.0, 400.0], [1300.0, 1000.0]);
+        let base = || {
+            let mut map = Document::default();
+            map.add(Shape::Land, &circle([1000.0, 700.0], 600.0), 0.0);
+            map.add(Shape::Forest, &outline, 0.0);
+            map
+        };
+        let (text, size) = ("Ill".to_owned(), 140.0);
+        let mut named = base();
+        country(&mut named, &outline, CountryColor::Teal);
+        let mut object = named.objects()[2].as_ref().clone();
+        if let Shape::Country {
+            name,
+            size: s,
+            name_offset,
+            ..
+        } = &mut object.shape
+        {
+            (*name, *s, *name_offset) = (text.clone(), size, [300.0, 300.0]);
+        }
+        named.replace(object);
+        // The same letters, without a country.
+        let mut labeled = base();
+        let label = Shape::Label {
+            text,
+            size,
+            tracking: size * 0.3,
+        };
+        labeled.add(label, &[[999.0, 700.0], [1001.0, 700.0]], 1.0);
+
+        let (base, named, labeled) = (
+            draw(&base(), PAPER, 1),
+            draw(&named, PAPER, 1),
+            draw(&labeled, PAPER, 1),
+        );
+        let (mut letters, mut same) = (0, 0);
+        for y in 580..760 {
+            for x in 850..1150 {
+                if rgb(&base, x, y) != rgb(&labeled, x, y) {
+                    letters += 1;
+                    same += (rgb(&named, x, y) == rgb(&labeled, x, y)) as usize;
+                }
+            }
+        }
+        // All but the smooth edges.
+        assert!(
+            letters > 3000 && same > letters * 8 / 10,
+            "{same} of {letters}"
+        );
     }
 
     #[test]

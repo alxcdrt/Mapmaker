@@ -5,18 +5,18 @@ use crate::check::Check;
 use crate::export;
 use crate::files::{Answer, Files, Leave, Next};
 use crate::gpu::{GpuMap, GpuMeshes, MapPainter};
-use crate::mesh::MapMesh;
+use crate::mesh::{self, MapMesh};
 use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 use eframe::{egui, egui_wgpu, wgpu};
-use map_core::document::{Document, Kind, RoadStyle, Shape, Style};
-use map_core::editor::{Editor, LABEL_SIZES, Tool};
+use map_core::document::{CountryColor, Document, Kind, LABEL_SIZES, RoadStyle, Shape, Style};
+use map_core::editor::{Editor, Tool};
 use map_core::file;
 use map_core::view::View;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
-const TOOLS: [(Tool, &str, Key); 12] = [
+const TOOLS: [(Tool, &str, Key); 13] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Draw(Kind::Land), "Land", Key::A),
     (Tool::Draw(Kind::Lake), "Lake", Key::L),
@@ -25,6 +25,7 @@ const TOOLS: [(Tool, &str, Key); 12] = [
     (Tool::Draw(Kind::Mountains), "Mountains", Key::M),
     (Tool::Draw(Kind::Hills), "Hills", Key::H),
     (Tool::Draw(Kind::Road), "Road", Key::D),
+    (Tool::Draw(Kind::Country), "Country", Key::B),
     (Tool::Place(Style::City), "City", Key::C),
     (Tool::Place(Style::Town), "Town", Key::T),
     (Tool::Place(Style::Castle), "Point of Interest", Key::P),
@@ -120,9 +121,7 @@ impl App {
     /// Prepares the map's current state for drawing.
     fn update_map(&mut self) {
         let objects = self.canvas.editor.document().objects();
-        let count = self.mesh.parts.len();
-        let changed = self.mesh.update(objects);
-        if !changed.is_empty() || count != self.mesh.parts.len() {
+        if self.mesh.refresh(objects) {
             self.map = self.meshes.update(&self.render_state.device, &self.mesh);
         }
     }
@@ -349,7 +348,36 @@ fn text_field(ui: &mut egui::Ui, text: &mut String, id: egui::Id, start: bool) -
     ui.add(field.desired_width(f32::INFINITY))
 }
 
-/// Fields for a label or place.
+/// A button that shows a country's color.
+fn swatch(ui: &mut egui::Ui, color: CountryColor, chosen: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+    // As it looks on the map, mixed with parchment.
+    let [r, g, b, _] = mesh::wash(color);
+    let [r, g, b] =
+        [(r, 240), (g, 222), (b, 180)].map(|(c, p): (u8, u16)| (u16::from(c) * p / 255) as u8);
+    let visuals = ui.visuals();
+    let stroke = if chosen {
+        egui::Stroke::new(3.0, visuals.strong_text_color())
+    } else if response.hovered() || response.has_focus() {
+        egui::Stroke::new(1.5, visuals.strong_text_color())
+    } else {
+        egui::Stroke::new(1.0, visuals.weak_text_color())
+    };
+    let fill = egui::Color32::from_rgb(r, g, b);
+    ui.painter().rect(
+        rect.shrink(1.0),
+        3.0,
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, color.name())
+    });
+    response.on_hover_text(color.name()).clicked()
+}
+
+/// Fields for what only some kinds of objects have.
 fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
     let Some(object) = editor.selected().cloned() else {
         return;
@@ -396,6 +424,46 @@ fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
                     .max_decimals(0);
                 let response = ui.add(slider);
                 finished |= response.drag_stopped() || response.lost_focus();
+            }
+        }
+        Shape::Country {
+            name, size, color, ..
+        } => {
+            ui.add_space(6.0);
+            ui.label("Name");
+            finished |= text_field(ui, name, id, start).lost_focus();
+            ui.add_space(6.0);
+            ui.label("Name size");
+            let slider = egui::Slider::new(size, LABEL_SIZES)
+                .clamping(egui::SliderClamping::Edits)
+                .max_decimals(0);
+            let response = ui.add(slider);
+            finished |= response.drag_stopped() || response.lost_focus();
+            ui.add_space(6.0);
+            ui.label("Color");
+            let mut chosen = *color;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for color in CountryColor::ALL {
+                    if swatch(ui, color, color == chosen) {
+                        chosen = color;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let button = ui.add_enabled(
+                editor.can_bring_to_front(),
+                egui::Button::new("Bring to Front"),
+            );
+            let hint = "Take the land shared with other countries";
+            let to_front = button.on_hover_text(hint).clicked();
+            if chosen != *color {
+                editor.set_color(chosen);
+                return;
+            }
+            if to_front {
+                editor.bring_to_front();
+                return;
             }
         }
         Shape::Road { style } => {
@@ -632,16 +700,23 @@ mod tests {
 
     #[test]
     fn new_objects_are_named_at_once() {
-        for tool in [Tool::Place(Style::Town), Tool::Draw(Kind::Label)] {
+        for tool in [
+            Tool::Place(Style::Town),
+            Tool::Draw(Kind::Label),
+            Tool::Draw(Kind::Country),
+        ] {
             let ctx = egui::Context::default();
             let mut editor = Editor::default();
             editor.set_tool(tool);
             editor.press([100.0, 100.0], 1.0);
             editor.drag([500.0, 100.0], 1.0);
+            if tool == Tool::Draw(Kind::Country) {
+                editor.drag([300.0, 400.0], 1.0);
+            }
             editor.release(1.0);
             let new = editor.selected().unwrap().clone();
             panel_frame(&ctx, &mut editor, Default::default());
-            for (key, letter) in [(Key::C, "C"), (Key::F, "f"), (Key::Delete, "")] {
+            for (key, letter) in [(Key::B, "C"), (Key::F, "f"), (Key::Delete, "")] {
                 let mut input = press(key, Modifiers::NONE);
                 if !letter.is_empty() {
                     input.events.push(egui::Event::Text(letter.to_owned()));
@@ -651,6 +726,7 @@ mod tests {
             let text = |editor: &Editor| match &editor.selected().unwrap().shape {
                 Shape::Place { name, .. } => name.clone(),
                 Shape::Label { text, .. } => text.clone(),
+                Shape::Country { name, .. } => name.clone(),
                 _ => panic!("not something with a name"),
             };
             assert_eq!(text(&editor), "Cf");
@@ -695,6 +771,46 @@ mod tests {
         assert!(is_trail(&editor));
         editor.undo();
         assert_eq!(editor.selected().unwrap().shape, Shape::Road { style });
+    }
+
+    #[test]
+    fn countries_can_be_changed_in_the_panel() {
+        let mut document = Document::default();
+        let id = document.add_country(&LAND, 1.0);
+        document.add_country(&LAND, 1.0);
+        document.commit();
+        let before = document.objects().to_vec();
+        let mut editor = Editor::new(document);
+        editor.select(Some(id));
+        let ctx = egui::Context::default();
+        let (mut colors, mut to_front) = (Vec::new(), 0);
+        // Click all over the panel above the notes.
+        for y in (20..260).step_by(8) {
+            for x in (6..220).step_by(8) {
+                let pos = egui::pos2(x as f32, y as f32);
+                for pressed in [None, Some(true), Some(false), None] {
+                    panel_frame(&ctx, &mut editor, pointer(pos, pressed));
+                }
+                let objects = editor.document().objects().to_vec();
+                if objects == before {
+                    continue;
+                }
+                if objects[0].id != id {
+                    to_front += 1;
+                } else if let Shape::Country { color, .. } = objects[0].shape
+                    && !colors.contains(&color)
+                {
+                    colors.push(color);
+                }
+                editor.undo();
+                assert_eq!(editor.document().objects(), before, "one step");
+                editor.select(Some(id));
+            }
+        }
+        // All but the one it has.
+        colors.retain(|&color| color != CountryColor::Red);
+        assert_eq!(colors.len(), 7, "{colors:?}");
+        assert!(to_front > 0);
     }
 
     /// Moves the pointer, and presses or releases its button if given.
