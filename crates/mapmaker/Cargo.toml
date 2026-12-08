@@ -1,0 +1,14 @@
+[package]
+name = "mapmaker"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+eframe = "0.38.0"
+lyon = "1.0.19"
+map-core = { path = "../map-core" }
+png = "0.18.1"
+pollster = "1.0.3"
+rfd = "0.18.0"
+rustybuzz = "0.20.1"

@@ -1,0 +1,226 @@
+//! Saving maps to files.
+
+use crate::document::{Document, Object, Shape};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
+use std::io::{self, Write};
+use std::path::Path;
+
+pub const EXTENSION: &str = "mapmaker";
+const VERSION: u32 = 1;
+/// Map positions beyond this are surely a mistake.
+const FARTHEST: f32 = 1e6;
+
+#[derive(Serialize, Deserialize)]
+struct Contents {
+    version: u32,
+    next_id: u64,
+    objects: Vec<Object>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    version: u32,
+}
+
+#[derive(Debug)]
+pub enum LoadError {
+    Unreadable(io::Error),
+    NotAMap,
+    Newer,
+    Damaged(String),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Unreadable(error) => write!(f, "{error}"),
+            Self::NotAMap => write!(f, "this is not a Mapmaker map, or it is damaged"),
+            Self::Newer => write!(f, "this map needs a newer version of Mapmaker"),
+            Self::Damaged(problem) => write!(f, "the map is damaged: {problem}"),
+        }
+    }
+}
+
+fn encode(map: &Document) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(&Contents {
+        version: VERSION,
+        next_id: map.next_id(),
+        objects: map.objects().iter().map(|o| o.as_ref().clone()).collect(),
+    })
+}
+
+fn decode(text: &str) -> Result<Document, LoadError> {
+    let header: Header = serde_json::from_str(text).map_err(|_| LoadError::NotAMap)?;
+    if header.version > VERSION {
+        return Err(LoadError::Newer);
+    }
+    let damaged = |problem: &str| Err(LoadError::Damaged(problem.to_owned()));
+    if header.version == 0 {
+        return damaged("unknown version");
+    }
+    let contents: Contents =
+        serde_json::from_str(text).map_err(|e| LoadError::Damaged(e.to_string()))?;
+    let mut ids = HashSet::new();
+    for object in &contents.objects {
+        if !ids.insert(object.id) {
+            return damaged("two objects have the same ID");
+        }
+        if object.id.0 >= contents.next_id {
+            return damaged("an object's ID is out of range");
+        }
+        if object.points.len() < object.kind().minimum_points() {
+            return damaged("an object has too few points");
+        }
+        let sensible = |v: &f32| v.is_finite() && v.abs() <= FARTHEST;
+        let mut numbers = object.points.iter().flatten().chain(&object.anchor);
+        let label = match object.shape {
+            Shape::Label { size, tracking, .. } => [size, tracking],
+            _ => [0.0; 2],
+        };
+        if !numbers.all(sensible) || !sensible(&object.roughness) || !label.iter().all(sensible) {
+            return damaged("a number is out of range");
+        }
+    }
+    Ok(Document::from_parts(contents.objects, contents.next_id))
+}
+
+pub fn load(path: &Path) -> Result<Document, LoadError> {
+    let bytes = std::fs::read(path).map_err(LoadError::Unreadable)?;
+    decode(std::str::from_utf8(&bytes).map_err(|_| LoadError::NotAMap)?)
+}
+
+/// Saves a map. If this fails, any file already there is left as it was.
+pub fn save(map: &Document, path: &Path) -> io::Result<()> {
+    let text = encode(map)?;
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(name);
+    let result = write_file(&temporary, &text).and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A new folder that is removed afterwards.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("mapmaker-test-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn maps_survive_saving_and_loading() {
+        let folder = Folder::new("round-trip");
+        let path = folder.0.join("world.mapmaker");
+        let mut map = Document::demo();
+        let mut object = map.objects()[0].as_ref().clone();
+        object.notes = "Founded in 1021.\n\"Old\" capital: Ærenfell".to_owned();
+        object.points[0] = [0.1, 1.0 / 3.0];
+        map.replace(object);
+        // A deleted object's ID must stay used.
+        let last = map.objects().last().unwrap().id;
+        map.remove(last);
+        map.commit();
+
+        save(&map, &path).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.objects(), map.objects());
+        assert_eq!(loaded.next_id(), map.next_id());
+        assert!(!loaded.is_unsaved() && !loaded.can_undo());
+
+        // Saving again replaces the file and leaves nothing else behind.
+        save(&Document::default(), &path).unwrap();
+        assert!(load(&path).unwrap().objects().is_empty());
+        assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_old_file() {
+        let folder = Folder::new("failed-save");
+        let path = folder.0.join("world.mapmaker");
+        save(&Document::demo(), &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Windows refuses to replace a read-only file.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+        let result = save(&Document::default(), &path);
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        if result.is_err() {
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+
+        // A folder in the way always fails.
+        let blocked = folder.0.join("blocked");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(save(&Document::demo(), &blocked).is_err());
+        assert!(blocked.join("inside").is_dir());
+        assert!(save(&Document::demo(), &folder.0.join("missing/world.mapmaker")).is_err());
+        assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn bad_files_are_refused() {
+        assert!(matches!(decode("hello"), Err(LoadError::NotAMap)));
+        assert!(matches!(decode("{}"), Err(LoadError::NotAMap)));
+        let newer = r#"{"version": 2, "something": "new"}"#;
+        assert!(matches!(decode(newer), Err(LoadError::Newer)));
+
+        let good = encode(&Document::demo()).unwrap();
+        assert!(decode(&good).is_ok());
+        assert!(decode(&good[..good.len() / 2]).is_err());
+        let replaced = |from: &str, to: &str| {
+            assert!(good.contains(from), "{from}");
+            decode(&good.replacen(from, to, 1))
+        };
+        let is_damaged = |result| matches!(result, Err(LoadError::Damaged(_)));
+        assert!(is_damaged(replaced("\"id\": 2", "\"id\": 1")));
+        assert!(is_damaged(replaced("\"next_id\": 10", "\"next_id\": 9")));
+        assert!(is_damaged(replaced(
+            "\"kind\": \"lake\"",
+            "\"kind\": \"volcano\""
+        )));
+        assert!(is_damaged(replaced("420.0", "4e30")));
+        assert!(is_damaged(replaced("420.0", "null")));
+
+        let mut few = Document::default();
+        few.add(Shape::Land, &[[0.0, 0.0], [1.0, 1.0]], 1.0);
+        assert!(is_damaged(decode(&encode(&few).unwrap())));
+    }
+
+    #[test]
+    fn missing_files_are_reported() {
+        assert!(matches!(
+            load(Path::new("no such file")),
+            Err(LoadError::Unreadable(_))
+        ));
+    }
+}

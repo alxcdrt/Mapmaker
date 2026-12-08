@@ -1,0 +1,306 @@
+//! Saves the map as an image.
+
+use crate::gpu::{GpuMap, MapPainter, SAMPLES};
+use eframe::wgpu;
+use map_core::view::View;
+use std::error::Error;
+use std::path::Path;
+
+/// How many times larger than the screen exported images are.
+pub const SCALE: u32 = 4;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Images are drawn in tiles to stay within the GPU's texture size limit.
+const TILE: u32 = 2048;
+
+pub struct Image {
+    pub size: [u32; 2],
+    pub rgb: Vec<u8>,
+}
+
+/// Draws what `view` shows in an area of `pixels`, enlarged by `scale`.
+pub fn render(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    map: &GpuMap,
+    view: View,
+    pixels: [u32; 2],
+    scale: u32,
+) -> Result<Image, Box<dyn Error>> {
+    let painter = MapPainter::new(device, FORMAT);
+    let size = pixels.map(|p| p * scale);
+    let pixel_scale = view.scale * scale as f32;
+    let mut rgb = vec![0; size[0] as usize * size[1] as usize * 3];
+    for top in (0..size[1]).step_by(TILE as usize) {
+        for left in (0..size[0]).step_by(TILE as usize) {
+            let tile = [TILE.min(size[0] - left), TILE.min(size[1] - top)];
+            let offset = |start: u32, tile: u32, whole: u32| {
+                (start as f32 + tile as f32 / 2.0 - whole as f32 / 2.0) / pixel_scale
+            };
+            let tile_view = View {
+                center: [
+                    view.center[0] + offset(left, tile[0], size[0]),
+                    view.center[1] + offset(top, tile[1], size[1]),
+                ],
+                scale: pixel_scale,
+            };
+            painter.set_view(queue, tile_view, tile);
+            let rgba = render_tile(device, queue, &painter, map, tile)?;
+            for (y, row) in rgba.chunks_exact(tile[0] as usize * 4).enumerate() {
+                let start = ((top as usize + y) * size[0] as usize + left as usize) * 3;
+                for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                    rgb[start + x * 3..start + x * 3 + 3].copy_from_slice(&pixel[..3]);
+                }
+            }
+        }
+    }
+    Ok(Image { size, rgb })
+}
+
+fn render_tile(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    painter: &MapPainter,
+    map: &GpuMap,
+    [width, height]: [u32; 2],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = |samples, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("export"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let drawn = texture(SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let resolved = texture(
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("export"),
+        size: stride as u64 * height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("export"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &drawn.create_view(&Default::default()),
+                depth_slice: None,
+                resolve_target: Some(&resolved.create_view(&Default::default())),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                    store: wgpu::StoreOp::Discard,
+                },
+            })],
+            ..Default::default()
+        });
+        painter.draw(map, &mut pass);
+    }
+    encoder.copy_texture_to_buffer(
+        resolved.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        extent,
+    );
+    queue.submit([encoder.finish()]);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = sender.send(result);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    receiver.recv()??;
+    let data = buffer.get_mapped_range(..)?;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for row in data.chunks_exact(stride as usize) {
+        rgba.extend_from_slice(&row[..width as usize * 4]);
+    }
+    Ok(rgba)
+}
+
+pub fn save(image: &Image, path: &Path) -> Result<(), Box<dyn Error>> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, image.size[0], image.size[1]);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&image.rgb)?;
+    writer.finish()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::GpuMeshes;
+    use crate::mesh::MapMesh;
+    use map_core::Point;
+    use map_core::document::{Document, MAP_SIZE, Shape};
+
+    fn draw(map: &Document, pixels: [u32; 2], scale: u32) -> Image {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("a GPU is available");
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+            .expect("the GPU can be used");
+        let face = crate::font::face(map_core::label::FONT).expect("the font is valid");
+        let mut mesh = MapMesh::default();
+        mesh.update(map.objects(), &face);
+        let gpu_map = GpuMeshes::new(&device).update(&device, &mesh);
+        let view = View::fit(MAP_SIZE, pixels.map(|p| p as f32));
+        render(&device, &queue, &gpu_map, view, pixels, scale).expect("the map can be drawn")
+    }
+
+    fn export(pixels: [u32; 2], scale: u32) -> Image {
+        draw(&Document::demo(), pixels, scale)
+    }
+
+    fn circle(center: Point, radius: f32) -> Vec<Point> {
+        (0..16)
+            .map(|i| {
+                let a = i as f32 / 16.0 * std::f32::consts::TAU;
+                [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+            })
+            .collect()
+    }
+
+    /// The darkest and lightest red on a line across a map drawn with one
+    /// pixel per unit. Ink is below 100, water about 190 and land about 236.
+    fn reds(map: &Document, from: Point, to: Point) -> (u8, u8) {
+        let image = draw(map, MAP_SIZE.map(|v| v as u32), 1);
+        let reds: Vec<u8> = (0..=1000)
+            .map(|i| {
+                let t = i as f32 / 1000.0;
+                let [x, y] = std::array::from_fn(|k| (from[k] + (to[k] - from[k]) * t) as usize);
+                image.rgb[(y * MAP_SIZE[0] as usize + x) * 3]
+            })
+            .collect();
+        (*reds.iter().min().unwrap(), *reds.iter().max().unwrap())
+    }
+
+    #[test]
+    fn overlapping_land_is_joined() {
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([800.0, 700.0], 200.0), 0.0);
+        map.add(Shape::Land, &circle([1100.0, 700.0], 200.0), 0.0);
+        let (darkest, _) = reds(&map, [640.0, 700.0], [1260.0, 700.0]);
+        assert!(darkest > 205, "{darkest}");
+        // There is still a coast around both.
+        assert!(reds(&map, [500.0, 700.0], [800.0, 700.0]).0 < 100);
+        assert!(reds(&map, [1100.0, 700.0], [1400.0, 700.0]).0 < 100);
+    }
+
+    #[test]
+    fn water_is_joined() {
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([1000.0, 700.0], 600.0), 0.0);
+        map.add(Shape::Lake, &circle([900.0, 500.0], 100.0), 0.0);
+        map.add(Shape::Lake, &circle([1050.0, 500.0], 100.0), 0.0);
+        // From land, through a lake and land, into the sea.
+        map.add(Shape::River, &[[950.0, 200.0], [950.0, 1380.0]], 0.0);
+        let across_lakes = reds(&map, [820.0, 500.0], [1130.0, 500.0]);
+        assert!(
+            across_lakes.0 > 160 && across_lakes.1 < 215,
+            "{across_lakes:?}"
+        );
+        let down_river = reds(&map, [950.0, 420.0], [950.0, 1370.0]);
+        assert!(down_river.0 > 160 && down_river.1 < 215, "{down_river:?}");
+        // The shore and the river's banks are drawn, but not in the sea.
+        assert!(reds(&map, [760.0, 500.0], [840.0, 500.0]).0 < 100);
+        assert!(reds(&map, [900.0, 1000.0], [1000.0, 1000.0]).0 < 100);
+        assert!(reds(&map, [900.0, 1365.0], [1000.0, 1365.0]).0 > 160);
+    }
+
+    #[test]
+    fn reopened_maps_look_identical() {
+        use map_core::{
+            document::Kind,
+            editor::{Editor, Tool},
+            file,
+        };
+        let mut editor = Editor::default();
+        for (kind, center, radius) in [
+            (Kind::Land, [1000.0, 700.0], 500.0),
+            (Kind::Lake, [800.0, 600.0], 100.0),
+            (Kind::Forest, [1200.0, 800.0], 150.0),
+            (Kind::River, [1000.0, 700.0], 250.0),
+        ] {
+            editor.set_tool(Tool::Draw(kind));
+            editor.press([center[0] + radius, center[1]], 0.5);
+            for p in circle(center, radius) {
+                editor.drag(p, 0.5);
+            }
+            editor.release(0.5);
+        }
+        assert_eq!(editor.document().objects().len(), 4);
+        let path =
+            std::env::temp_dir().join(format!("mapmaker-look-{}.mapmaker", std::process::id()));
+        file::save(editor.document(), &path).unwrap();
+        let reopened = file::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let pixels = [1000, 700];
+        let before = draw(editor.document(), pixels, 2);
+        assert!(before.rgb == draw(&reopened.unwrap(), pixels, 2).rgb);
+    }
+
+    #[test]
+    fn export_is_four_times_larger_and_matches() {
+        let pixels = [701, 467];
+        let (small, large) = (export(pixels, 1), export(pixels, SCALE));
+        // More than one tile wide, with a partial tile.
+        assert_eq!(large.size, [2804, 1868]);
+        assert_eq!(large.rgb.len(), 2804 * 1868 * 3);
+
+        // Scaled back down, it is the same picture apart from edge smoothing.
+        let mut difference = 0u64;
+        for y in 0..pixels[1] as usize {
+            for x in 0..pixels[0] as usize {
+                for c in 0..3 {
+                    let mut sum = 0u32;
+                    for k in 0..16 {
+                        let (px, py) = (x * 4 + k % 4, y * 4 + k / 4);
+                        sum += large.rgb[(py * 2804 + px) * 3 + c] as u32;
+                    }
+                    let shown = small.rgb[(y * pixels[0] as usize + x) * 3 + c];
+                    difference += (sum / 16).abs_diff(shown as u32) as u64;
+                }
+            }
+        }
+        let average = difference as f64 / small.rgb.len() as f64;
+        assert!(average < 2.0, "average difference {average}");
+    }
+
+    #[test]
+    fn exports_are_repeatable() {
+        assert!(export([300, 200], 2).rgb == export([300, 200], 2).rgb);
+    }
+
+    #[test]
+    fn unwritable_path_is_an_error() {
+        let image = Image {
+            size: [1, 1],
+            rgb: vec![0; 3],
+        };
+        assert!(save(&image, Path::new("no/such/folder/map.png")).is_err());
+    }
+}
