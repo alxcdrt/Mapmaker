@@ -3,7 +3,7 @@
 //! `scale` is always the number of screen pixels per map unit.
 
 use crate::Point;
-use crate::document::{Document, Kind, Object, ObjectId, Shape, Style};
+use crate::document::{Document, Kind, Object, ObjectId, RoadStyle, Shape, Style};
 use crate::geometry::{contains, distance, distance_to_line, nearest_segment, simplify};
 use std::sync::Arc;
 
@@ -228,6 +228,11 @@ impl Editor {
             Kind::Lake => Shape::Lake,
             Kind::River => Shape::River,
             Kind::Forest => Shape::Forest,
+            Kind::Mountains => Shape::Mountains,
+            Kind::Hills => Shape::Hills,
+            Kind::Road => Shape::Road {
+                style: RoadStyle::Road,
+            },
             Kind::Label => {
                 // Text reads from left to right.
                 if points[points.len() - 1][0] < points[0][0] {
@@ -273,7 +278,15 @@ impl Editor {
             self.select(in_front);
             return;
         }
-        let front_to_back = [Kind::Forest, Kind::River, Kind::Lake, Kind::Land];
+        let front_to_back = [
+            Kind::Road,
+            Kind::Forest,
+            Kind::Hills,
+            Kind::Mountains,
+            Kind::River,
+            Kind::Lake,
+            Kind::Land,
+        ];
         let hit = front_to_back.iter().find_map(|&kind| {
             let mut objects = self.document.objects().iter().rev();
             objects
@@ -393,6 +406,15 @@ impl Editor {
         self.finish_change();
         self.set_shape(shape);
         self.finish_change();
+    }
+
+    /// Changes the selected road into a trail or back.
+    pub fn set_road_style(&mut self, style: RoadStyle) {
+        if self.selected().is_some_and(|o| o.kind() == Kind::Road) {
+            self.finish_change();
+            self.set_shape(Shape::Road { style });
+            self.finish_change();
+        }
     }
 
     pub fn finish_change(&mut self) {
@@ -1041,6 +1063,114 @@ mod tests {
         let moved = editor.selected().unwrap().lettering()[0].origin;
         editor.set_style(Style::Marker);
         assert_eq!(editor.selected().unwrap().lettering()[0].origin, moved);
+    }
+
+    const PATH: [Point; 3] = [[120.0, 300.0], [300.0, 330.0], [480.0, 300.0]];
+
+    #[test]
+    fn roads_and_relief_are_drawn() {
+        let mut editor = Editor::default();
+        for (kind, line) in [
+            (Kind::Mountains, &SQUARE[..]),
+            (Kind::Hills, &SQUARE),
+            (Kind::Road, &PATH),
+        ] {
+            draw(&mut editor, kind, line);
+            let object = editor.selected().unwrap().clone();
+            assert_eq!(object.kind(), kind);
+            assert!(!editor.is_naming());
+
+            // Cancelled or too small.
+            let count = kinds(&editor).len();
+            editor.set_tool(Tool::Draw(kind));
+            editor.press(line[0], 1.0);
+            editor.drag(line[1], 1.0);
+            editor.cancel();
+            editor.release(1.0);
+            stroke(&mut editor, &[[0.0, 0.0], [6.0, 0.0], [6.0, 6.0]]);
+            editor.set_tool(Tool::Select);
+            assert_eq!(kinds(&editor).len(), count);
+        }
+        let Shape::Road { style } = editor.selected().unwrap().shape else {
+            panic!("not a road")
+        };
+        assert_eq!(style, RoadStyle::Road);
+    }
+
+    #[test]
+    fn roads_are_in_front_of_areas() {
+        let mut editor = Editor::default();
+        let road = draw(&mut editor, Kind::Road, &PATH);
+        let town = place(&mut editor, Style::Town, [480.0, 300.0]);
+        let mountains = draw(&mut editor, Kind::Mountains, &SQUARE);
+        draw(&mut editor, Kind::Land, &SQUARE);
+        let mut pick = |p: Point| {
+            editor.select(None);
+            editor.click(p, 1.0);
+            editor.selected().unwrap().id
+        };
+        assert_eq!(pick([300.0, 334.0]), road);
+        assert_eq!(pick([480.0, 290.0]), town);
+        assert_eq!(pick([300.0, 400.0]), mountains);
+
+        // Trees are in front of relief, and hills in front of mountains.
+        for kind in [Kind::Hills, Kind::Forest] {
+            let id = draw(&mut editor, kind, &SQUARE);
+            editor.select(None);
+            editor.click([300.0, 400.0], 1.0);
+            assert_eq!(editor.selected().unwrap().id, id);
+            editor.select(None);
+            editor.click([300.0, 334.0], 1.0);
+            assert_eq!(editor.selected().unwrap().id, road);
+        }
+    }
+
+    #[test]
+    fn roads_and_relief_can_be_reshaped() {
+        for (kind, line, minimum) in [
+            (Kind::Road, &PATH[..], 2),
+            (Kind::Mountains, &SQUARE, 3),
+            (Kind::Hills, &SQUARE, 3),
+        ] {
+            let mut editor = Editor::default();
+            draw(&mut editor, kind, line);
+            let points = |editor: &Editor| editor.selected().unwrap().map_points();
+            let [x, y] = points(&editor)[1];
+            editor.press([x, y], 1.0);
+            editor.drag([x + 30.0, y + 20.0], 1.0);
+            editor.release(1.0);
+            assert_eq!(points(&editor)[1], [x + 30.0, y + 20.0]);
+            editor.undo();
+            assert_eq!(points(&editor)[1], [x, y]);
+            for _ in 0..6 {
+                let p = points(&editor)[0];
+                editor.right_click(p, 1.0);
+            }
+            assert_eq!(points(&editor).len(), minimum);
+        }
+    }
+
+    #[test]
+    fn roads_become_trails() {
+        let mut editor = Editor::default();
+        draw(&mut editor, Kind::Road, &PATH);
+        editor.set_notes("The king's way".to_owned());
+        editor.finish_change();
+        let before = editor.selected().unwrap().clone();
+        editor.set_road_style(RoadStyle::Trail);
+        let after = editor.selected().unwrap().clone();
+        let mut expected = before.as_ref().clone();
+        expected.shape = Shape::Road {
+            style: RoadStyle::Trail,
+        };
+        assert_eq!(*after, expected);
+        editor.undo();
+        assert_eq!(editor.selected(), Some(&before));
+
+        // Nothing else can become one.
+        draw(&mut editor, Kind::River, &PATH);
+        editor.set_road_style(RoadStyle::Trail);
+        assert_eq!(editor.selected().unwrap().kind(), Kind::River);
     }
 
     #[test]

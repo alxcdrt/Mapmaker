@@ -8,7 +8,7 @@ use lyon::math::point;
 use lyon::path::Path;
 use map_core::Point;
 use map_core::document::Style;
-use map_core::geometry::wobble_small;
+use map_core::geometry::{Bridge, ribbon, wobble_small};
 
 const ROOF: Color = [186, 128, 96, 255];
 const SHADE: Color = [206, 186, 148, 255];
@@ -36,6 +36,48 @@ pub fn draw(mesh: &mut Mesh, style: Style, at: Point) {
             Style::Tower => lone_tower(&mut pen),
             Style::Marker => marker(&mut pen),
         }
+    }
+}
+
+/// Draws a bridge over a river for a road of the given width.
+pub fn draw_bridge(mesh: &mut Mesh, bridge: &Bridge, width: f32) {
+    let (d, half) = (bridge.direction, bridge.span / 2.0);
+    let at = |along: f32, across: f32| {
+        [
+            bridge.center[0] + d[0] * along - d[1] * across,
+            bridge.center[1] + d[1] * along + d[0] * across,
+        ]
+    };
+    let side = width / 2.0 + 0.6;
+    let deck = [
+        at(-half, -side),
+        at(half, -side),
+        at(half, side),
+        at(-half, side),
+    ];
+    mesh.fill(&polygon(&deck), LAND);
+    // Planks.
+    let count = (bridge.span / 4.0).ceil().max(2.0) as usize;
+    for k in 1..count {
+        let x = -half + bridge.span * k as f32 / count as f32;
+        let plank = [at(x, -side), at(x, side)];
+        mesh.triangles(&ribbon(&plank, &[0.7; 2], false), INK);
+    }
+    // Railings that open out at the ends.
+    for sign in [-1.0, 1.0] {
+        let rail = [
+            at(-half - 3.0, sign * (side + 3.0)),
+            at(-half, sign * side),
+            at(half, sign * side),
+            at(half + 3.0, sign * (side + 3.0)),
+        ];
+        let mut builder = Path::builder();
+        builder.begin(point(rail[0][0], rail[0][1]));
+        for p in &rail[1..] {
+            builder.line_to(point(p[0], p[1]));
+        }
+        builder.end(false);
+        mesh.stroke(&builder.build(), 2.2, INK);
     }
 }
 

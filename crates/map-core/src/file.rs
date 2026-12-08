@@ -9,7 +9,8 @@ use std::path::Path;
 
 pub const EXTENSION: &str = "mapmaker";
 /// 1: land, lakes, rivers, forests and labels. 2: places.
-const VERSION: u32 = 2;
+/// 3: roads, mountains and hills.
+const VERSION: u32 = 3;
 /// Map positions beyond this are surely a mistake.
 const FARTHEST: f32 = 1e6;
 
@@ -197,7 +198,7 @@ mod tests {
     fn bad_files_are_refused() {
         assert!(matches!(decode("hello"), Err(LoadError::NotAMap)));
         assert!(matches!(decode("{}"), Err(LoadError::NotAMap)));
-        let newer = r#"{"version": 3, "something": "new"}"#;
+        let newer = r#"{"version": 4, "something": "new"}"#;
         assert!(matches!(decode(newer), Err(LoadError::Newer)));
 
         let good = encode(&Document::demo()).unwrap();
@@ -209,7 +210,7 @@ mod tests {
         };
         let is_damaged = |result| matches!(result, Err(LoadError::Damaged(_)));
         assert!(is_damaged(replaced("\"id\": 2", "\"id\": 1")));
-        assert!(is_damaged(replaced("\"next_id\": 17", "\"next_id\": 16")));
+        assert!(is_damaged(replaced("\"next_id\": 22", "\"next_id\": 21")));
         assert!(is_damaged(replaced(
             "\"kind\": \"lake\"",
             "\"kind\": \"volcano\""
@@ -221,9 +222,15 @@ mod tests {
             "\"style\": \"temple\"",
             "\"style\": \"pub\""
         )));
+        assert!(is_damaged(replaced(
+            "\"style\": \"trail\"",
+            "\"style\": \"rail\""
+        )));
 
         // A place with two points.
-        let mut place = Document::demo().objects().last().unwrap().as_ref().clone();
+        let demo = Document::demo();
+        let place = demo.objects().iter().find(|o| o.kind() == Kind::Place);
+        let mut place = place.unwrap().as_ref().clone();
         place.points.push([5.0, 5.0]);
         let place = Document::from_parts(vec![place], 100);
         assert!(is_damaged(decode(&encode(&place).unwrap())));
@@ -243,6 +250,26 @@ mod tests {
         assert_eq!(map.next_id(), 10);
         assert_eq!(map.objects()[0].notes, "Île d'Eldermere\nFounded in 1021");
         // The same as today's demo map, apart from the notes.
+        let demo = Document::demo();
+        for (old, new) in map.objects().iter().zip(demo.objects()) {
+            assert!(old.looks_like(new), "{:?}", old.id);
+        }
+        let again = decode(&encode(&map).unwrap()).unwrap();
+        assert_eq!(again.objects(), map.objects());
+    }
+
+    #[test]
+    fn maps_from_version_2_open() {
+        let text = include_str!("../tests/data/version-2.mapmaker");
+        assert!(text.contains("\"version\": 2"));
+        let map = decode(text).unwrap();
+        let ids: Vec<u64> = map.objects().iter().map(|o| o.id.0).collect();
+        assert_eq!(ids, (1..=15).collect::<Vec<_>>());
+        assert_eq!(map.next_id(), 17);
+        assert_eq!(
+            map.objects()[9].notes,
+            "Port of Île d'Eldermere\nTwo harbors"
+        );
         let demo = Document::demo();
         for (old, new) in map.objects().iter().zip(demo.objects()) {
             assert!(old.looks_like(new), "{:?}", old.id);

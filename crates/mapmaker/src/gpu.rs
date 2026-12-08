@@ -1,6 +1,6 @@
 //! Draws a map on the GPU, on screen or into an image.
 
-use crate::mesh::{self, BEHIND_TREES, Instance, Layer, MapMesh, Mesh, Part, Vertex};
+use crate::mesh::{self, BEHIND_SYMBOLS, Instance, Layer, MapMesh, Mesh, Part, Vertex};
 use eframe::wgpu::{self, util::DeviceExt as _};
 use map_core::view::View;
 use std::ops::Range;
@@ -47,7 +47,7 @@ struct Draw {
     mesh: GpuMesh,
     indices: Range<u32>,
     instances: wgpu::Buffer,
-    instance_count: u32,
+    instance_range: Range<u32>,
 }
 
 /// A map's triangles on the GPU, in drawing order.
@@ -56,8 +56,9 @@ pub struct GpuMap(Vec<Draw>);
 /// Keeps triangles that have not changed on the GPU.
 pub struct GpuMeshes {
     sea: Draw,
-    tree: GpuMesh,
-    tree_indices: u32,
+    /// Every picture of a symbol, and which indices belong to each.
+    pictures: GpuMesh,
+    picture_indices: Vec<Range<u32>>,
     /// One instance, in place.
     once: wgpu::Buffer,
     parts: Vec<(Arc<Part>, GpuMesh)>,
@@ -70,16 +71,17 @@ impl GpuMeshes {
             size: [1.0; 2],
         };
         let once = instance_buffer(device, &[in_place]);
-        let (sea, tree) = (mesh::sea(), mesh::tree());
+        let sea = mesh::sea();
+        let (pictures, picture_indices) = crate::relief::pictures();
         Self {
             sea: Draw {
                 mesh: GpuMesh::new(device, &sea),
                 indices: 0..sea.indices.len() as u32,
                 instances: once.clone(),
-                instance_count: 1,
+                instance_range: 0..1,
             },
-            tree: GpuMesh::new(device, &tree),
-            tree_indices: tree.indices.len() as u32,
+            pictures: GpuMesh::new(device, &pictures),
+            picture_indices,
             once,
             parts: Vec::new(),
         }
@@ -112,7 +114,7 @@ impl GpuMeshes {
                     mesh: mesh.clone(),
                     indices: indices.clone(),
                     instances: self.once.clone(),
-                    instance_count: 1,
+                    instance_range: 0..1,
                 };
                 // Lower places are in front.
                 let height = match layer {
@@ -123,20 +125,29 @@ impl GpuMeshes {
             }
         }
         draws.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let behind = draws.partition_point(|(layer, ..)| *layer <= BEHIND_TREES);
+        let behind = draws.partition_point(|(layer, ..)| *layer <= BEHIND_SYMBOLS);
         let mut draws: Vec<Draw> = draws.into_iter().map(|(.., draw)| draw).collect();
 
-        // All forests together, so that lower trees are in front.
-        let mut trees: Vec<Instance> = map.parts.iter().flat_map(|p| &p.trees).copied().collect();
-        trees.sort_by(|a, b| a.offset[1].total_cmp(&b.offset[1]));
-        if !trees.is_empty() {
-            let draw = Draw {
-                mesh: self.tree.clone(),
-                indices: 0..self.tree_indices,
-                instances: instance_buffer(device, &trees),
-                instance_count: trees.len() as u32,
-            };
-            draws.insert(behind, draw);
+        // Everything together, so that lower symbols are in front.
+        let mut symbols: Vec<(usize, Instance)> =
+            map.parts.iter().flat_map(|p| &p.symbols).copied().collect();
+        symbols.sort_by(|a, b| a.1.offset[1].total_cmp(&b.1.offset[1]));
+        if !symbols.is_empty() {
+            let (pictures, instances): (Vec<usize>, Vec<Instance>) = symbols.into_iter().unzip();
+            let instances = instance_buffer(device, &instances);
+            // Neighbors with the same picture are drawn together.
+            let mut start = 0;
+            let runs = pictures.chunk_by(|a, b| a == b).map(|run| {
+                let range = start..start + run.len() as u32;
+                start = range.end;
+                Draw {
+                    mesh: self.pictures.clone(),
+                    indices: self.picture_indices[run[0]].clone(),
+                    instances: instances.clone(),
+                    instance_range: range,
+                }
+            });
+            draws.splice(behind..behind, runs);
         }
         draws.insert(0, self.sea.clone());
         Arc::new(GpuMap(draws))
@@ -245,7 +256,7 @@ impl MapPainter {
             pass.set_vertex_buffer(0, draw.mesh.vertices.slice(..));
             pass.set_vertex_buffer(1, draw.instances.slice(..));
             pass.set_index_buffer(draw.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(draw.indices.clone(), 0, 0..draw.instance_count);
+            pass.draw_indexed(draw.indices.clone(), 0, draw.instance_range.clone());
         }
     }
 }

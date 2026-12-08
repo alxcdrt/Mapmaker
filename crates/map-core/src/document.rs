@@ -1,7 +1,7 @@
 //! What a map contains, and the history of changes to it.
 
 use crate::Point;
-use crate::geometry::{smooth, wobble};
+use crate::geometry::{Symbol, scatter, smooth, wobble};
 use crate::label::{self, PlacedGlyph};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -10,6 +10,10 @@ use std::sync::Arc;
 pub const MAP_SIZE: Point = [2000.0, 1400.0];
 /// Distance between trees.
 pub const TREE_SPACING: f32 = 21.5;
+/// Distances between mountains and between hills. Like the trees', they decide
+/// what saved maps look like.
+const MOUNTAIN_SPACING: f32 = 52.0;
+const HILL_SPACING: f32 = 40.0;
 /// Distance between samples on drawn lines.
 const STEP: f32 = 1.0;
 const UNDO_LIMIT: usize = 500;
@@ -26,6 +30,9 @@ pub enum Kind {
     Forest,
     Label,
     Place,
+    Road,
+    Mountains,
+    Hills,
 }
 
 impl Kind {
@@ -37,18 +44,31 @@ impl Kind {
             Kind::Forest => "Forest",
             Kind::Label => "Label",
             Kind::Place => "Place",
+            Kind::Road => "Road",
+            Kind::Mountains => "Mountains",
+            Kind::Hills => "Hills",
         }
     }
 
     /// Whether the points form an outline rather than a line.
     pub fn is_area(self) -> bool {
-        matches!(self, Kind::Land | Kind::Lake | Kind::Forest)
+        matches!(self, Kind::Land | Kind::Lake) || self.spacing().is_some()
+    }
+
+    /// Distance between the symbols that fill areas of this kind.
+    pub fn spacing(self) -> Option<f32> {
+        match self {
+            Kind::Forest => Some(TREE_SPACING),
+            Kind::Mountains => Some(MOUNTAIN_SPACING),
+            Kind::Hills => Some(HILL_SPACING),
+            _ => None,
+        }
     }
 
     pub fn minimum_points(self) -> usize {
         match self {
-            Kind::Land | Kind::Lake | Kind::Forest => 3,
-            Kind::River | Kind::Label => 2,
+            Kind::Land | Kind::Lake | Kind::Forest | Kind::Mountains | Kind::Hills => 3,
+            Kind::River | Kind::Label | Kind::Road => 2,
             Kind::Place => 1,
         }
     }
@@ -59,7 +79,8 @@ impl Kind {
             Kind::Land => 1.0,
             Kind::Lake => 0.6,
             Kind::River => 0.45,
-            Kind::Forest | Kind::Label | Kind::Place => 0.0,
+            Kind::Road => 0.25,
+            Kind::Forest | Kind::Label | Kind::Place | Kind::Mountains | Kind::Hills => 0.0,
         }
     }
 }
@@ -84,6 +105,29 @@ pub enum Shape {
         /// From the anchor to the left end of the name's baseline.
         name_offset: Point,
     },
+    Road {
+        style: RoadStyle,
+    },
+    Mountains,
+    Hills,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoadStyle {
+    Road,
+    Trail,
+}
+
+impl RoadStyle {
+    pub const ALL: [RoadStyle; 2] = [RoadStyle::Road, RoadStyle::Trail];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RoadStyle::Road => "Road",
+            RoadStyle::Trail => "Trail",
+        }
+    }
 }
 
 /// What a place looks like.
@@ -197,6 +241,9 @@ impl Object {
             Shape::Forest => Kind::Forest,
             Shape::Label { .. } => Kind::Label,
             Shape::Place { .. } => Kind::Place,
+            Shape::Road { .. } => Kind::Road,
+            Shape::Mountains => Kind::Mountains,
+            Shape::Hills => Kind::Hills,
         }
     }
 
@@ -224,6 +271,28 @@ impl Object {
             .into_iter()
             .map(|p| self.to_map(p))
             .collect()
+    }
+
+    /// The symbols that fill the area, in map positions.
+    pub fn symbols(&self) -> Vec<Symbol> {
+        let Some(spacing) = self.kind().spacing() else {
+            return Vec::new();
+        };
+        let outline = smooth(&self.points, true, 4.0);
+        let mut symbols = scatter(&outline, spacing, [0.0; 2], self.seed);
+        if symbols.is_empty() {
+            // Even the smallest area has one.
+            symbols.push(Symbol {
+                position: self.points[0],
+                size: spacing * 1.3,
+                mirrored: false,
+                variant: 0,
+            });
+        }
+        for symbol in &mut symbols {
+            symbol.position = self.to_map(symbol.position);
+        }
+        symbols
     }
 
     /// Whether this is a label with nothing to show.
@@ -583,6 +652,70 @@ impl Document {
             };
             map.add(place, &[position], 1.0);
         }
+        map.add(
+            Shape::Mountains,
+            &[
+                [980.0, 300.0],
+                [1100.0, 275.0],
+                [1250.0, 290.0],
+                [1290.0, 400.0],
+                [1200.0, 455.0],
+                [1080.0, 440.0],
+                [1010.0, 390.0],
+            ],
+            1.0,
+        );
+        map.add(
+            Shape::Hills,
+            &[
+                [430.0, 740.0],
+                [540.0, 690.0],
+                [610.0, 780.0],
+                [580.0, 900.0],
+                [460.0, 910.0],
+            ],
+            1.0,
+        );
+        let roads: [(RoadStyle, &[Point]); 3] = [
+            (
+                RoadStyle::Road,
+                &[
+                    [690.0, 1052.0],
+                    [820.0, 985.0],
+                    [940.0, 940.0],
+                    [1050.0, 890.0],
+                    [1180.0, 850.0],
+                    [1320.0, 815.0],
+                    [1370.0, 730.0],
+                    [1345.0, 600.0],
+                    [1290.0, 473.0],
+                ],
+            ),
+            (
+                RoadStyle::Trail,
+                &[
+                    [590.0, 424.0],
+                    [740.0, 400.0],
+                    [900.0, 354.0],
+                    [1040.0, 315.0],
+                    [1180.0, 312.0],
+                    [1330.0, 322.0],
+                ],
+            ),
+            (
+                RoadStyle::Trail,
+                &[
+                    [1290.0, 473.0],
+                    [1190.0, 500.0],
+                    [1080.0, 480.0],
+                    [980.0, 420.0],
+                    [900.0, 354.0],
+                ],
+            ),
+        ];
+        for (style, points) in roads {
+            map.add(Shape::Road { style }, points, 1.0);
+        }
         map.mark_saved();
         map.undo.clear();
         map
@@ -598,16 +731,22 @@ impl Document {
         let columns = (count as f32 * 1.4).sqrt().ceil().max(1.0) as usize;
         let cell = MAP_SIZE[0] / columns as f32;
         for i in 1..count {
+            // Roads and mountains share the cells of forests.
+            let at = match i % 9 {
+                6 => i - 3,
+                7 => i - 4,
+                _ => i,
+            };
             let center = [
-                (i % columns) as f32 * cell + cell / 2.0,
-                (i / columns) as f32 * cell + cell / 2.0,
+                (at % columns) as f32 * cell + cell / 2.0,
+                (at / columns) as f32 * cell + cell / 2.0,
             ];
             let text = format!("Number {i}");
-            let (shape, radius) = match i % 6 {
+            let (shape, radius) = match i % 9 {
                 0 => (Shape::Land, cell * 0.45),
                 1 => (Shape::Lake, cell * 0.3),
                 2 => (Shape::River, cell * 0.45),
-                3 => (Shape::Forest, cell * 0.9),
+                3 => (Shape::Forest, cell * 1.2),
                 4 => (
                     Shape::Label {
                         text,
@@ -616,8 +755,16 @@ impl Document {
                     },
                     cell * 0.45,
                 ),
+                6 => (
+                    Shape::Road {
+                        style: RoadStyle::ALL[i / 9 % 2],
+                    },
+                    cell * 0.7,
+                ),
+                7 => (Shape::Mountains, cell * 1.2),
+                8 => (Shape::Hills, cell * 0.8),
                 _ => {
-                    let style = Style::ALL[i / 6 % Style::ALL.len()];
+                    let style = Style::ALL[i / 9 % Style::ALL.len()];
                     let place = Shape::Place {
                         style,
                         name: text,
@@ -663,6 +810,9 @@ mod tests {
             Kind::Forest,
             Kind::Label,
             Kind::Place,
+            Kind::Road,
+            Kind::Mountains,
+            Kind::Hills,
         ] {
             assert!(map.objects().iter().any(|o| o.kind() == kind), "{kind:?}");
         }
@@ -703,6 +853,47 @@ mod tests {
             let letters = object.lettering();
             assert_eq!(letters.len(), 7);
             assert!(letters[0].origin[0] > 300.0 + style.half_width());
+        }
+    }
+
+    #[test]
+    fn new_kinds_have_lines_and_areas() {
+        let map = Document::demo();
+        for object in map.objects() {
+            let (kind, line) = (object.kind(), object.line());
+            let (area, points) = match kind {
+                Kind::Road => (false, 2),
+                Kind::Mountains | Kind::Hills => (true, 3),
+                _ => continue,
+            };
+            assert_eq!((kind.is_area(), kind.minimum_points()), (area, points));
+            assert!(line.len() > 100);
+            assert_eq!(object.symbols().is_empty(), !area, "{kind:?}");
+        }
+        // Even tiny areas have a symbol.
+        let mut map = Document::default();
+        for shape in [Shape::Forest, Shape::Mountains, Shape::Hills] {
+            let id = map.add(shape, &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], 1.0);
+            assert_eq!(map.get(id).unwrap().symbols().len(), 1);
+        }
+    }
+
+    #[test]
+    fn enlarged_areas_keep_their_symbols() {
+        for shape in [Shape::Mountains, Shape::Hills] {
+            let mut map = Document::default();
+            let corners = [[0.0, 0.0], [600.0, 0.0], [600.0, 400.0], [0.0, 400.0]];
+            let id = map.add(shape, &corners, 1.0);
+            let mut object = map.get(id).unwrap().as_ref().clone();
+            let before = object.symbols();
+            object.points[2] = [900.0, 700.0];
+            let after = object.symbols();
+            assert!(after.len() > before.len());
+            // The curve changes a little at the neighboring corners too.
+            let inside = |s: &&Symbol| s.position[0] < 400.0 && s.position[1] < 300.0;
+            let kept: Vec<_> = before.iter().filter(inside).collect();
+            assert!(kept.len() > 10 && kept.iter().all(|s| after.contains(s)));
+            assert!(kept.iter().any(|s| s.variant % 3 != kept[0].variant % 3));
         }
     }
 

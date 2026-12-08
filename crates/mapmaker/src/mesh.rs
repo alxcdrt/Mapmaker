@@ -1,6 +1,6 @@
 //! Turns map contents into colored triangles.
 
-use crate::symbols;
+use crate::{relief, symbols};
 use lyon::math::{Point as LyonPoint, point};
 use lyon::path::Path;
 use lyon::tessellation::{
@@ -8,8 +8,8 @@ use lyon::tessellation::{
     StrokeTessellator, StrokeVertex, VertexBuffers,
 };
 use map_core::Point;
-use map_core::document::{Kind, Object, ObjectId, Shape, TREE_SPACING};
-use map_core::geometry::{contains, noise, ribbon, river_widths, scatter, smooth};
+use map_core::document::{Kind, Object, ObjectId, RoadStyle, Shape};
+use map_core::geometry::{self, Bridge, Symbol, contains, noise, ribbon, river_widths, smooth};
 use map_core::label::{self, Segment};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -21,10 +21,16 @@ pub const INK: Color = [62, 44, 30, 255];
 const FAINT_INK: Color = [128, 124, 108, 255];
 pub const LAND: Color = [236, 220, 182, 255];
 const WATER: Color = [190, 198, 186, 255];
+/// The surface of roads.
+pub const ROAD: Color = [226, 203, 158, 255];
 const LEAVES: Color = [205, 198, 148, 255];
 
 /// Distance from the coast and width of each ripple, outermost first.
 const RIPPLES: [(f32, f32); 3] = [(30.0, 0.8), (19.0, 1.0), (9.5, 1.2)];
+const ROAD_WIDTH: f32 = 8.0;
+/// Lengths of a trail's dashes and of the gaps between them.
+const TRAIL_DASH: usize = 9;
+const TRAIL_GAP: usize = 6;
 /// Width of the edge around letters, for a font size of 1.
 const LETTER_EDGE: f32 = 0.1;
 /// Largest error of tessellated curves, in map units: below a quarter pixel in
@@ -43,13 +49,17 @@ pub enum Layer {
     LakeInk,
     Lake,
     RiverWater,
+    RoadEdges,
+    RoadSurfaces,
+    Trails,
+    Bridges,
     Places,
     LetterEdges,
     Letters,
 }
 
-/// The layer that trees are drawn in front of.
-pub const BEHIND_TREES: Layer = Layer::RiverWater;
+/// The layer that trees and relief are drawn in front of.
+pub const BEHIND_SYMBOLS: Layer = Layer::Bridges;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -59,7 +69,7 @@ pub struct Vertex {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance {
     pub offset: Point,
     pub size: Point,
@@ -72,7 +82,7 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    fn triangles(&mut self, triangles: &[[Point; 3]], color: Color) {
+    pub fn triangles(&mut self, triangles: &[[Point; 3]], color: Color) {
         for position in triangles.iter().flatten() {
             self.indices.push(self.vertices.len() as u32);
             self.vertices.push(Vertex {
@@ -125,30 +135,35 @@ impl Mesh {
 /// One object's triangles.
 pub struct Part {
     object: Arc<Object>,
-    /// For a river, the land it may run through.
-    land: Vec<Arc<Part>>,
-    line: Vec<Point>,
+    /// The object's line. Shared by later versions with the same look, so that
+    /// comparing pointers tells whether it changed.
+    line: Arc<Vec<Point>>,
+    /// The lines of nearby objects that affect this one: land for a river,
+    /// rivers for a road, and roads for an area filled with symbols.
+    neighbors: Vec<Arc<Vec<Point>>>,
     pub mesh: Mesh,
     /// Which of the mesh's indices belong to each layer.
     pub layers: Vec<(Layer, Range<u32>)>,
-    pub trees: Vec<Instance>,
+    /// Symbols filling the area, and which picture each is.
+    pub symbols: Vec<(usize, Instance)>,
 }
 
 impl Part {
-    fn new(object: &Arc<Object>, land: Vec<Arc<Part>>) -> Self {
+    fn new(object: &Arc<Object>, line: Arc<Vec<Point>>, neighbors: Vec<Arc<Vec<Point>>>) -> Self {
         let mut part = Self {
             object: object.clone(),
-            land,
-            line: object.line(),
+            line,
+            neighbors,
             mesh: Mesh::default(),
             layers: Vec::new(),
-            trees: Vec::new(),
+            symbols: Vec::new(),
         };
         match &object.shape {
             Shape::Land => part.add_land(),
             Shape::Lake => part.add_lake(),
             Shape::River => part.add_river(),
-            Shape::Forest => part.add_forest(),
+            Shape::Forest | Shape::Mountains | Shape::Hills => part.add_symbols(),
+            Shape::Road { style } => part.add_road(*style),
             Shape::Place { style, .. } => {
                 let at = object.anchor;
                 part.layer(Layer::Places, |mesh, _| symbols::draw(mesh, *style, at));
@@ -211,9 +226,9 @@ impl Part {
         let widths = river_widths(self.line.len());
         // Banks are drawn only on land.
         let outlines: Vec<Vec<Point>> = self
-            .land
+            .neighbors
             .iter()
-            .map(|part| part.line.iter().step_by(4).copied().collect())
+            .map(|line| line.iter().step_by(4).copied().collect())
             .collect();
         let on_land = |p: Point| outlines.iter().any(|outline| contains(outline, p));
         let dry = classify(&self.line, on_land);
@@ -233,23 +248,85 @@ impl Part {
         });
     }
 
-    fn add_forest(&mut self) {
-        let object = &self.object;
-        let outline = smooth(&object.points, true, 4.0);
-        let mut symbols = scatter(&outline, TREE_SPACING, [0.0; 2], object.seed);
-        if symbols.is_empty() {
-            // Even the smallest forest has a tree.
-            symbols = vec![map_core::geometry::Symbol {
-                position: object.points[0],
-                size: TREE_SPACING * 1.3,
-                mirrored: false,
-            }];
+    fn add_road(&mut self, style: RoadStyle) {
+        let bridges: Vec<Bridge> = self
+            .neighbors
+            .iter()
+            .flat_map(|river| geometry::bridges(&self.line, river))
+            .collect();
+        let count = self.line.len();
+        match style {
+            RoadStyle::Road => {
+                for (layer, width, color) in [
+                    (Layer::RoadEdges, ROAD_WIDTH, INK),
+                    (Layer::RoadSurfaces, ROAD_WIDTH - 2.6, ROAD),
+                ] {
+                    self.layer(layer, |mesh, line| {
+                        mesh.triangles(&ribbon(line, &vec![width; count], false), color)
+                    });
+                }
+                self.layer(Layer::Bridges, |mesh, _| {
+                    for bridge in &bridges {
+                        symbols::draw_bridge(mesh, bridge, ROAD_WIDTH);
+                    }
+                });
+            }
+            RoadStyle::Trail => self.layer(Layer::Trails, |mesh, line| {
+                let wet = |i: usize| {
+                    let near = |b: &Bridge| i.abs_diff(b.index) as f32 <= b.span / 2.0;
+                    bridges.iter().any(near)
+                };
+                for start in (0..count.saturating_sub(1)).step_by(TRAIL_DASH + TRAIL_GAP) {
+                    let end = (start + TRAIL_DASH).min(count - 1);
+                    let dry: Vec<Point> = (start..=end)
+                        .filter(|&i| !wet(i))
+                        .map(|i| line[i])
+                        .collect();
+                    if dry.len() > 2 {
+                        mesh.triangles(&ribbon(&dry, &vec![2.3; dry.len()], false), INK);
+                    }
+                }
+            }),
         }
-        self.trees = symbols
-            .into_iter()
-            .map(|s| Instance {
-                offset: object.to_map(s.position),
-                size: [if s.mirrored { -s.size } else { s.size }, s.size],
+    }
+
+    /// Fills the area with symbols, except where they would cover a road.
+    fn add_symbols(&mut self) {
+        const CELL: f32 = 32.0;
+        let cell = |v: f32| (v / CELL).floor() as i32;
+        let mut road: HashMap<[i32; 2], Vec<Point>> = HashMap::new();
+        for &p in self
+            .neighbors
+            .iter()
+            .flat_map(|line| line.iter().step_by(2))
+        {
+            road.entry(p.map(cell)).or_default().push(p);
+        }
+        let kind = self.object.kind();
+        let [half, height] = relief::extent(kind);
+        let covers_road = |s: &Symbol| {
+            let margin = ROAD_WIDTH / 2.0;
+            let [x, y] = s.position;
+            let (left, right) = (x - half * s.size - margin, x + half * s.size + margin);
+            let (top, bottom) = (y - height * s.size - margin, y + margin);
+            (cell(top)..=cell(bottom)).any(|cy| {
+                (cell(left)..=cell(right)).any(|cx| {
+                    road.get(&[cx, cy]).is_some_and(|points| {
+                        points.iter().any(|p| {
+                            (left..=right).contains(&p[0]) && (top..=bottom).contains(&p[1])
+                        })
+                    })
+                })
+            })
+        };
+        let mut symbols = self.object.symbols();
+        symbols.retain(|s| !covers_road(s));
+        self.symbols = symbols
+            .iter()
+            .map(|s| {
+                let (picture, size) = relief::picture(kind, s);
+                let offset = s.position;
+                (picture, Instance { offset, size })
             })
             .collect();
     }
@@ -285,41 +362,56 @@ impl MapMesh {
     pub fn update(&mut self, objects: &[Arc<Object>]) -> Vec<ObjectId> {
         let old: HashMap<ObjectId, Arc<Part>> =
             self.parts.drain(..).map(|p| (p.object.id, p)).collect();
-        let mut changed: Vec<ObjectId> = Vec::new();
-        let mut current = |object: &Arc<Object>, land: Vec<Arc<Part>>| {
-            if let Some(part) = old.get(&object.id)
-                && part.object.looks_like(object)
-                && part.land.len() == land.len()
-                && part.land.iter().zip(&land).all(|(a, b)| Arc::ptr_eq(a, b))
-            {
-                return part.clone();
-            }
-            changed.push(object.id);
-            Arc::new(Part::new(object, land))
-        };
-        let land: Vec<_> = objects
+        let lines: Vec<Arc<Vec<Point>>> = objects
             .iter()
-            .filter(|o| o.kind() == Kind::Land)
-            .map(|o| (o.id, o.bounds(), current(o, Vec::new())))
-            .collect();
-        self.parts = objects
-            .iter()
-            .map(|o| match o.kind() {
-                Kind::Land => {
-                    let (.., part) = land
-                        .iter()
-                        .find(|(id, ..)| *id == o.id)
-                        .expect("built above");
-                    part.clone()
-                }
-                Kind::River => {
-                    let bounds = o.bounds();
-                    let near = land.iter().filter(|(_, b, _)| overlap(*b, bounds));
-                    current(o, near.map(|(.., part)| part.clone()).collect())
-                }
-                _ => current(o, Vec::new()),
+            .map(|object| match old.get(&object.id) {
+                Some(part) if part.object.looks_like(object) => part.line.clone(),
+                _ => Arc::new(object.line()),
             })
             .collect();
+        let bounds: Vec<[Point; 2]> = objects.iter().map(|o| o.bounds()).collect();
+        let of_kind = |kind| -> Vec<usize> {
+            (0..objects.len())
+                .filter(|&i| objects[i].kind() == kind)
+                .collect()
+        };
+        let (land, rivers, roads) = (
+            of_kind(Kind::Land),
+            of_kind(Kind::River),
+            of_kind(Kind::Road),
+        );
+        let mut changed: Vec<ObjectId> = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            let affecting: &[usize] = match object.kind() {
+                Kind::River => &land,
+                Kind::Road => &rivers,
+                kind if kind.spacing().is_some() => &roads,
+                _ => &[],
+            };
+            let neighbors: Vec<_> = affecting
+                .iter()
+                .filter(|&&k| overlap(bounds[i], bounds[k]))
+                .map(|&k| lines[k].clone())
+                .collect();
+            let part = match old.get(&object.id) {
+                Some(part)
+                    if part.object.looks_like(object)
+                        && part.neighbors.len() == neighbors.len()
+                        && part
+                            .neighbors
+                            .iter()
+                            .zip(&neighbors)
+                            .all(|(a, b)| Arc::ptr_eq(a, b)) =>
+                {
+                    part.clone()
+                }
+                _ => {
+                    changed.push(object.id);
+                    Arc::new(Part::new(object, lines[i].clone(), neighbors))
+                }
+            };
+            self.parts.push(part);
+        }
         changed
     }
 }
@@ -459,5 +551,89 @@ mod tests {
         assert_eq!(forest, [id_of(&map, Kind::Forest)]);
         assert_eq!(land, [id_of(&map, Kind::Land), id_of(&map, Kind::River)]);
         assert!(notes.is_empty());
+    }
+
+    const LINE: [Point; 2] = [[500.0, 700.0], [1500.0, 700.0]];
+
+    fn symbol_count(map: &Document) -> usize {
+        let mut mesh = MapMesh::default();
+        mesh.update(map.objects());
+        mesh.parts.iter().map(|p| p.symbols.len()).sum()
+    }
+
+    fn rectangle(min: Point, max: Point) -> [Point; 4] {
+        [min, [max[0], min[1]], max, [min[0], max[1]]]
+    }
+
+    #[test]
+    fn crossings_follow_changes() {
+        let mut map = Document::default();
+        let road = Shape::Road {
+            style: RoadStyle::Road,
+        };
+        let road = map.add(road, &LINE, 0.0);
+        let river = map.add(Shape::River, &[[1000.0, 400.0], [1000.0, 1000.0]], 0.0);
+        let land = map.add(
+            Shape::Land,
+            &rectangle([300.0, 300.0], [1700.0, 1100.0]),
+            0.0,
+        );
+        let mut mesh = MapMesh::default();
+        mesh.update(map.objects());
+        let has_bridge = |mesh: &MapMesh| {
+            let part = mesh.parts.iter().find(|p| p.object.id == road).unwrap();
+            part.layers
+                .iter()
+                .any(|(layer, _)| *layer == Layer::Bridges)
+        };
+        assert!(has_bridge(&mesh));
+        // Land affects the river's banks but not the bridge.
+        let mut object = map.get(land).unwrap().as_ref().clone();
+        object.points[0][0] += 5.0;
+        map.replace(object);
+        assert_eq!(mesh.update(map.objects()), [river, land]);
+        // Moving the river away removes the bridge, and back restores it.
+        for (x, expected) in [(1600.0, false), (1200.0, true)] {
+            let mut object = map.get(river).unwrap().as_ref().clone();
+            object.anchor[0] = x;
+            map.replace(object);
+            assert!(mesh.update(map.objects()).contains(&road));
+            assert_eq!(has_bridge(&mesh), expected);
+        }
+        map.remove(river);
+        mesh.update(map.objects());
+        assert!(!has_bridge(&mesh));
+    }
+
+    #[test]
+    fn symbols_make_way_for_roads() {
+        for shape in [Shape::Forest, Shape::Mountains, Shape::Hills] {
+            let kind_name = format!("{shape:?}");
+            let mut map = Document::default();
+            let area = map.add(shape, &rectangle([600.0, 400.0], [1400.0, 1000.0]), 0.0);
+            let all = map.get(area).unwrap().symbols();
+            assert_eq!(symbol_count(&map), all.len());
+            for style in RoadStyle::ALL {
+                let road = map.add(Shape::Road { style }, &LINE, 0.0);
+                let mut mesh = MapMesh::default();
+                mesh.update(map.objects());
+                let left = &mesh.parts[0].symbols;
+                assert!(
+                    left.len() < all.len() && left.len() > all.len() / 2,
+                    "{kind_name}"
+                );
+                let [_, height] = relief::extent(map.get(area).unwrap().kind());
+                for (_, s) in left {
+                    let (top, bottom) = (s.offset[1] - height * s.size[1], s.offset[1]);
+                    assert!(bottom < 700.0 || top > 700.0, "{kind_name} {s:?}");
+                }
+                // Symbols away from the road stay.
+                let far = |y: f32| (y - 700.0).abs() > 100.0;
+                let count = all.iter().filter(|s| far(s.position[1])).count();
+                assert_eq!(left.iter().filter(|(_, s)| far(s.offset[1])).count(), count);
+                map.remove(road);
+                assert_eq!(symbol_count(&map), all.len());
+            }
+        }
     }
 }

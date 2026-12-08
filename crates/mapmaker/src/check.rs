@@ -19,12 +19,13 @@ type Screenshot = Arc<Mutex<Option<Arc<egui::ColorImage>>>>;
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Navigate,
-    Edit,
+    EditLand,
+    EditRoad,
     Finish,
 }
 
-/// Pans and zooms for ten seconds, drags a point of a landmass for ten seconds,
-/// then saves frame times and images to a folder and closes the window.
+/// Pans and zooms for ten seconds, drags a point of a landmass and then one of a
+/// road for ten seconds each, then saves frame times and images to a folder and closes the window.
 pub struct Check {
     folder: PathBuf,
     phase: Phase,
@@ -61,18 +62,30 @@ impl Check {
     pub fn steer(&mut self, canvas: &mut Canvas) {
         let t = self.elapsed();
         let mut view = canvas.fit();
+        // Between phases, leave the map as it was.
+        if self.phase_start.is_none() && self.grabbed.take().is_some() {
+            canvas.editor.cancel();
+        }
         match self.phase {
             Phase::Navigate => {
                 view.scale *= 1.0 + 3.5 * (1.0 - (t * 0.9).cos());
                 view.pan([350.0 * (t * 1.7).sin(), 250.0 * (t * 1.3).cos()]);
             }
-            Phase::Edit => {
+            Phase::EditLand | Phase::EditRoad => {
+                let kind = match self.phase {
+                    Phase::EditLand => Kind::Land,
+                    _ => Kind::Road,
+                };
                 let editor = &mut canvas.editor;
                 if self.grabbed.is_none() {
                     let objects = editor.document().objects();
-                    if let Some(land) = objects.iter().find(|o| o.kind() == Kind::Land).cloned() {
-                        let p = land.map_points()[0];
-                        editor.select(Some(land.id));
+                    if let Some(object) = objects.iter().find(|o| o.kind() == kind).cloned() {
+                        let points = object.map_points();
+                        let p = match kind {
+                            Kind::Road => points[points.len() / 2],
+                            _ => points[0],
+                        };
+                        editor.select(Some(object.id));
                         editor.press(p, view.scale);
                         self.grabbed = Some(p);
                     }
@@ -82,12 +95,7 @@ impl Check {
                     editor.drag(to, view.scale);
                 }
             }
-            Phase::Finish => {
-                // Leave the map as it was.
-                if self.grabbed.take().is_some() {
-                    canvas.editor.cancel();
-                }
-            }
+            Phase::Finish => {}
         }
         canvas.view = Some(view);
     }
@@ -112,8 +120,9 @@ impl Check {
         }
         let over = self.elapsed() > WARM_UP + DURATION;
         match self.phase {
-            Phase::Navigate if over => self.next(Phase::Edit, "navigating", 16.7),
-            Phase::Edit if over => self.next(Phase::Finish, "editing", 33.0),
+            Phase::Navigate if over => self.next(Phase::EditLand, "navigating", 16.7),
+            Phase::EditLand if over => self.next(Phase::EditRoad, "editing land", 33.0),
+            Phase::EditRoad if over => self.next(Phase::Finish, "editing a road", 33.0),
             Phase::Finish => self.take_screenshot(app, ctx),
             _ => {}
         }

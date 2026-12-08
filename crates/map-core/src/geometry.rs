@@ -316,6 +316,114 @@ pub fn ribbon(points: &[Point], widths: &[f32], closed: bool) -> Vec<[Point; 3]>
     triangles
 }
 
+/// Where two segments cross, if they do.
+fn segments_cross(a: [Point; 2], b: [Point; 2]) -> Option<Point> {
+    let cross = |u: Point, v: Point| u[0] * v[1] - u[1] * v[0];
+    let (u, v, w) = (sub(a[1], a[0]), sub(b[1], b[0]), sub(b[0], a[0]));
+    let d = cross(u, v);
+    if d == 0.0 {
+        return None;
+    }
+    let (s, t) = (cross(w, v) / d, cross(w, u) / d);
+    // Each segment has its start but not its end, so that none count twice.
+    ((0.0..1.0).contains(&s) && (0.0..1.0).contains(&t)).then(|| lerp(a[0], a[1], s))
+}
+
+/// Where a line crosses another: the place, and the index in each line of the
+/// segment there. In order along the first line.
+pub fn crossings(a: &[Point], b: &[Point]) -> Vec<(Point, usize, usize)> {
+    const CHUNK: usize = 32;
+    // Pieces of the line with a box around each.
+    let pieces = |line: &[Point]| -> Vec<(usize, usize, [Point; 2])> {
+        let last = line.len().saturating_sub(1);
+        (0..last)
+            .step_by(CHUNK)
+            .map(|start| {
+                let end = (start + CHUNK).min(last);
+                let points = &line[start..=end];
+                let min = std::array::from_fn(|k| points.iter().fold(f32::MAX, |m, p| m.min(p[k])));
+                let max = std::array::from_fn(|k| points.iter().fold(f32::MIN, |m, p| m.max(p[k])));
+                (start, end, [min, max])
+            })
+            .collect()
+    };
+    let others = pieces(b);
+    let mut found = Vec::new();
+    for (start, end, [min, max]) in pieces(a) {
+        for &(from, to, [low, high]) in &others {
+            if (0..2).any(|k| min[k] > high[k] || low[k] > max[k]) {
+                continue;
+            }
+            for i in start..end {
+                for j in from..to {
+                    if let Some(p) = segments_cross([a[i], a[i + 1]], [b[j], b[j + 1]]) {
+                        found.push((p, i, j));
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by_key(|&(_, i, _)| i);
+    found
+}
+
+/// Where a road crosses a river.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bridge {
+    pub center: Point,
+    /// Unit direction of the road.
+    pub direction: Point,
+    /// Length from one end to the other.
+    pub span: f32,
+    /// Index in the road's line.
+    pub index: usize,
+}
+
+/// The unit direction of a line near one of its points.
+fn direction_at(line: &[Point], i: usize) -> Point {
+    let (a, b) = (i.saturating_sub(5), (i + 6).min(line.len() - 1));
+    let d = sub(line[b], line[a]);
+    let length = d[0].hypot(d[1]).max(1e-6);
+    d.map(|v| v / length)
+}
+
+/// The bridges needed for a road to cross a river, given the lines of both.
+pub fn bridges(road: &[Point], river: &[Point]) -> Vec<Bridge> {
+    /// Room on both banks together.
+    const BANKS: f32 = 11.0;
+    let widths = river_widths(river.len());
+    let mut result: Vec<Bridge> = Vec::new();
+    let mut last_crossing = [0.0; 2];
+    for (center, i, j) in crossings(road, river) {
+        let (along, flow) = (direction_at(road, i), direction_at(river, j));
+        // Longer at an angle, but not endless where they are nearly parallel.
+        let sine = (along[0] * flow[1] - along[1] * flow[0]).abs();
+        let span = (widths[j] + BANKS) / sine.max(1.0 / 3.0);
+        if let Some(bridge) = result.last_mut()
+            && distance(last_crossing, center) < bridge.span.max(span)
+        {
+            // Close together: one bridge over both.
+            let apart = distance(bridge.center, center);
+            let start = bridge.center;
+            bridge.center = lerp(start, center, 0.5);
+            bridge.index = (bridge.index + i) / 2;
+            if apart > 1.0 {
+                bridge.direction = sub(center, start).map(|v| v / apart);
+            }
+            bridge.span = bridge.span.max(span) + apart;
+        } else {
+            result.push(Bridge {
+                center,
+                direction: along,
+                span,
+                index: i,
+            });
+        }
+        last_crossing = center;
+    }
+    result
+}
+
 pub fn contains(polygon: &[Point], p: Point) -> bool {
     let mut inside = false;
     for i in 0..polygon.len() {
@@ -345,6 +453,8 @@ pub struct Symbol {
     pub position: Point,
     pub size: f32,
     pub mirrored: bool,
+    /// Random bits for choosing between pictures.
+    pub variant: u32,
 }
 
 /// Fills an outline with symbols about `spacing` apart, sorted so that drawing
@@ -371,6 +481,7 @@ pub fn scatter(outline: &[Point], spacing: f32, anchor: Point, seed: u64) -> Vec
                     position,
                     size: spacing * 1.3 * (0.85 + 0.3 * unit(bits, 2)),
                     mirrored: unit(bits, 3) < 0.5,
+                    variant: (hash(seed.wrapping_add(1), x, y) >> 40) as u32,
                 });
             }
         }
@@ -533,5 +644,46 @@ mod tests {
         let points = [[0.0, 0.0], [300.0, 0.0], [304.0, 4.0], [304.0, 300.0]];
         let line = smooth(&points, false, 1.0);
         assert!(line.iter().all(|p| p[0] < 315.0 && p[1] > -15.0));
+    }
+
+    fn straight(from: Point, to: Point) -> Vec<Point> {
+        smooth(&[from, to], false, 1.0)
+    }
+
+    #[test]
+    fn bridges_are_where_lines_cross() {
+        let river = straight([0.0, 100.0], [400.0, 100.0]);
+        let across = bridges(&straight([203.3, 0.0], [203.3, 200.0]), &river);
+        assert_eq!(across.len(), 1);
+        assert!(distance(across[0].center, [203.3, 100.0]) < 0.5);
+        assert!(across[0].direction[1] > 0.99);
+        let width = river_widths(river.len())[203];
+        assert!(across[0].span > width + 6.0);
+
+        // Longer at an angle, within a limit.
+        let slanted = bridges(&straight([100.0, 0.0], [300.0, 200.0]), &river);
+        assert!(slanted[0].span > across[0].span * 1.2);
+        let shallow = bridges(&straight([0.0, 90.0], [400.0, 110.0]), &river);
+        assert_eq!(shallow.len(), 1);
+        assert!(shallow[0].span < across[0].span * 3.1);
+
+        // None where they do not meet.
+        assert!(bridges(&straight([0.0, 0.0], [400.0, 90.0]), &river).is_empty());
+    }
+
+    #[test]
+    fn repeated_crossings_have_their_own_bridges() {
+        let river = straight([0.0, 100.0], [400.0, 100.0]);
+        let road = smooth(
+            &[[50.0, 0.0], [100.0, 200.0], [200.0, 0.0], [300.0, 200.0]],
+            false,
+            1.0,
+        );
+        assert_eq!(bridges(&road, &river).len(), 3);
+        // Unless they are close.
+        let road = [[200.0, 80.0], [202.0, 104.0], [206.0, 96.0], [208.0, 120.0]];
+        let road = smooth(&road, false, 1.0);
+        assert_eq!(crossings(&road, &river).len(), 3);
+        assert_eq!(bridges(&road, &river).len(), 1);
     }
 }

@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Stroke};
 use map_core::Point;
-use map_core::document::MAP_SIZE;
+use map_core::document::{Kind, MAP_SIZE};
 use map_core::editor::{Editor, Tool};
 use map_core::view::View;
 
@@ -213,7 +213,7 @@ impl Canvas {
             });
             for (i, p) in object.map_points().into_iter().enumerate() {
                 // A river's source or a label's start stands out.
-                let source = i == 0 && !object.kind().is_area();
+                let source = i == 0 && matches!(object.kind(), Kind::River | Kind::Label);
                 let fill = if source { HIGHLIGHT } else { Color32::WHITE };
                 painter.circle(to_screen(p), 4.5, fill, stroke);
             }
@@ -225,7 +225,7 @@ impl Canvas {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, pos2, vec2};
-    use map_core::document::{Document, Kind};
+    use map_core::document::Document;
 
     /// A canvas of 1000 x 700 points, where the map has a scale of one half.
     struct Screen {

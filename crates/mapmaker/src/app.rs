@@ -8,7 +8,7 @@ use crate::gpu::{GpuMap, GpuMeshes, MapPainter};
 use crate::mesh::MapMesh;
 use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 use eframe::{egui, egui_wgpu, wgpu};
-use map_core::document::{Document, Kind, Shape, Style};
+use map_core::document::{Document, Kind, RoadStyle, Shape, Style};
 use map_core::editor::{Editor, LABEL_SIZES, Tool};
 use map_core::file;
 use map_core::view::View;
@@ -16,12 +16,15 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
-const TOOLS: [(Tool, &str, Key); 9] = [
+const TOOLS: [(Tool, &str, Key); 12] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Draw(Kind::Land), "Land", Key::A),
     (Tool::Draw(Kind::Lake), "Lake", Key::L),
     (Tool::Draw(Kind::River), "River", Key::R),
     (Tool::Draw(Kind::Forest), "Forest", Key::F),
+    (Tool::Draw(Kind::Mountains), "Mountains", Key::M),
+    (Tool::Draw(Kind::Hills), "Hills", Key::H),
+    (Tool::Draw(Kind::Road), "Road", Key::D),
     (Tool::Place(Style::City), "City", Key::C),
     (Tool::Place(Style::Town), "Town", Key::T),
     (Tool::Place(Style::Castle), "Point of Interest", Key::P),
@@ -395,6 +398,19 @@ fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
                 finished |= response.drag_stopped() || response.lost_focus();
             }
         }
+        Shape::Road { style } => {
+            ui.add_space(6.0);
+            let mut chosen = *style;
+            ui.horizontal(|ui| {
+                for style in RoadStyle::ALL {
+                    ui.radio_value(&mut chosen, style, style.name());
+                }
+            });
+            if chosen != *style {
+                editor.set_road_style(chosen);
+            }
+            return;
+        }
         _ => return,
     }
     if shape != object.shape {
@@ -594,6 +610,13 @@ mod tests {
             commands(&ctx, Key::F, Modifiers::NONE)[..],
             [Command::Tool(Tool::Draw(Kind::Forest))]
         ));
+        for (tool, _, key) in TOOLS {
+            let given = commands(&ctx, key, Modifiers::NONE);
+            assert!(
+                matches!(given[..], [Command::Tool(t)] if t == tool),
+                "{key:?}"
+            );
+        }
     }
 
     /// Runs a frame as the window would, and returns the commands given.
@@ -639,6 +662,53 @@ mod tests {
             );
             editor.undo();
             assert_eq!(editor.selected(), Some(&new));
+        }
+    }
+
+    #[test]
+    fn roads_can_be_changed_in_the_panel() {
+        let mut document = Document::default();
+        let style = RoadStyle::Road;
+        let id = document.add(Shape::Road { style }, &LAND[..2], 1.0);
+        document.commit();
+        let mut editor = Editor::new(document);
+        editor.select(Some(id));
+        let ctx = egui::Context::default();
+        // Find the Trail button by clicking down and across the panel.
+        let is_trail = |editor: &Editor| {
+            editor.selected().unwrap().shape
+                == Shape::Road {
+                    style: RoadStyle::Trail,
+                }
+        };
+        'search: for y in (20..120).step_by(6) {
+            for x in (10..200).step_by(10) {
+                let pos = egui::pos2(x as f32, y as f32);
+                panel_frame(&ctx, &mut editor, pointer(pos, None));
+                panel_frame(&ctx, &mut editor, pointer(pos, Some(true)));
+                panel_frame(&ctx, &mut editor, pointer(pos, Some(false)));
+                if is_trail(&editor) {
+                    break 'search;
+                }
+            }
+        }
+        assert!(is_trail(&editor));
+        editor.undo();
+        assert_eq!(editor.selected().unwrap().shape, Shape::Road { style });
+    }
+
+    /// Moves the pointer, and presses or releases its button if given.
+    fn pointer(pos: egui::Pos2, pressed: Option<bool>) -> egui::RawInput {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend(pressed.map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }));
+        egui::RawInput {
+            events,
+            ..Default::default()
         }
     }
 

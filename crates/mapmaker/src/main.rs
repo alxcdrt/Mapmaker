@@ -5,6 +5,7 @@ mod export;
 mod files;
 mod gpu;
 mod mesh;
+mod relief;
 mod symbols;
 
 use eframe::{egui, wgpu};

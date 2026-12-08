@@ -155,7 +155,7 @@ mod tests {
     use crate::gpu::GpuMeshes;
     use crate::mesh::MapMesh;
     use map_core::Point;
-    use map_core::document::{Document, MAP_SIZE, Shape, Style};
+    use map_core::document::{Document, MAP_SIZE, RoadStyle, Shape, Style};
     use std::sync::LazyLock;
 
     /// Shared, because some drivers hang when several are opened at once.
@@ -287,6 +287,74 @@ mod tests {
         assert!(map(&[higher]) != alone);
         assert!(map(&[higher, lower]) == alone);
         assert!(map(&[lower, higher]) == alone);
+    }
+
+    fn road(map: &mut Document, style: RoadStyle, points: &[Point]) {
+        map.add(Shape::Road { style }, points, 0.0);
+    }
+
+    #[test]
+    fn crossing_roads_are_joined() {
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([1000.0, 700.0], 500.0), 0.0);
+        road(
+            &mut map,
+            RoadStyle::Road,
+            &[[800.0, 700.0], [1200.0, 700.0]],
+        );
+        road(
+            &mut map,
+            RoadStyle::Road,
+            &[[1000.0, 500.0], [1000.0, 900.0]],
+        );
+        assert!(reds(&map, [850.0, 700.0], [1150.0, 700.0]).0 > 170);
+        assert!(reds(&map, [1000.0, 550.0], [1000.0, 850.0]).0 > 170);
+        // Each still has edges.
+        assert!(reds(&map, [900.0, 680.0], [900.0, 720.0]).0 < 120);
+    }
+
+    #[test]
+    fn trails_are_dashed_and_ford_rivers() {
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([1000.0, 700.0], 600.0), 0.0);
+        road(
+            &mut map,
+            RoadStyle::Trail,
+            &[[800.0, 700.0], [1200.0, 700.0]],
+        );
+        let (darkest, lightest) = reds(&map, [850.0, 700.0], [950.0, 700.0]);
+        assert!(darkest < 100 && lightest > 190, "{darkest} {lightest}");
+        // Only water in the middle of a wide river.
+        map.add(Shape::River, &[[1000.0, 200.0], [1000.0, 1250.0]], 0.0);
+        let (darkest, lightest) = reds(&map, [998.0, 690.0], [1002.0, 710.0]);
+        assert!(darkest > 160 && lightest < 215, "{darkest} {lightest}");
+        // A road has a bridge there instead.
+        road(
+            &mut map,
+            RoadStyle::Road,
+            &[[800.0, 800.0], [1200.0, 800.0]],
+        );
+        assert!(reds(&map, [1000.0, 780.0], [1000.0, 820.0]).0 < 110);
+        assert!(reds(&map, [994.0, 800.0], [1006.0, 800.0]).1 > 215);
+    }
+
+    #[test]
+    fn lower_symbols_of_any_kind_are_in_front() {
+        let map = |symbols: &[(Shape, f32)]| {
+            let mut map = Document::default();
+            map.add(Shape::Land, &circle([1000.0, 700.0], 500.0), 0.0);
+            for (shape, y) in symbols {
+                let tiny = [[1000.0, *y], [1000.1, *y], [1000.0, y + 0.1]];
+                map.add(shape.clone(), &tiny, 0.0);
+            }
+            symbol_column(&map)
+        };
+        let alone = map(&[(Shape::Mountains, 700.0)]);
+        let (mountain, behind) = ((Shape::Mountains, 700.0), (Shape::Forest, 692.0));
+        assert!(map(std::slice::from_ref(&behind)) != map(&[]));
+        assert!(map(&[mountain.clone(), behind.clone()]) == alone);
+        assert!(map(&[behind, mountain.clone()]) == alone);
+        assert!(map(&[mountain, (Shape::Forest, 702.0)]) != alone);
     }
 
     #[test]
