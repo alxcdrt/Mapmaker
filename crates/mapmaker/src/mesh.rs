@@ -18,9 +18,9 @@ use std::sync::Arc;
 pub type Color = [u8; 4];
 
 pub const INK: Color = [62, 44, 30, 255];
-const FAINT_INK: Color = [128, 124, 108, 255];
+pub const FAINT_INK: Color = [128, 124, 108, 255];
 pub const LAND: Color = [236, 220, 182, 255];
-const WATER: Color = [190, 198, 186, 255];
+pub const WATER: Color = [190, 198, 186, 255];
 /// The surface of roads.
 pub const ROAD: Color = [226, 203, 158, 255];
 const LEAVES: Color = [205, 198, 148, 255];

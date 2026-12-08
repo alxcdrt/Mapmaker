@@ -4,8 +4,10 @@ mod check;
 mod export;
 mod files;
 mod gpu;
+mod icons;
 mod mesh;
 mod ornaments;
+mod palette;
 mod relief;
 mod symbols;
 

@@ -36,7 +36,7 @@ cargo run --release -p mapmaker -- --demo
 
 ### Drawing
 
-Choose a tool, then drag to draw or click to add a place. Areas close by themselves when you let go.
+Choose a tool from the column on the left, then drag to draw or click to add a place. Areas close by themselves when you let go. Move the mouse over a tool to see its name and key.
 
 | Tool | Key | Draws |
 |---|---|---|
@@ -47,8 +47,8 @@ Choose a tool, then drag to draw or click to add a place. Areas close by themsel
 | Forest | F | An outline, filled with trees |
 | Mountains | M | An outline, filled with mountains |
 | Hills | H | An outline, filled with hills |
-| Road | D | A line; make it a trail in the panel on the right |
 | Country | B | An outline; only land inside it counts, so cross the sea freely |
+| Road | D | A line; make it a trail in the panel on the right |
 | City | C | A place: click where it is |
 | Town | T | A place: click where it is |
 | Point of Interest | P | A place: click where it is, then choose its symbol in the panel on the right |

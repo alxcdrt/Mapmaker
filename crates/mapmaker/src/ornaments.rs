@@ -11,7 +11,7 @@ use std::f32::consts::TAU;
 
 /// Around the border, and in it.
 const PAGE: Color = [224, 206, 166, 255];
-const RED: Color = [172, 92, 66, 255];
+pub const RED: Color = [172, 92, 66, 255];
 /// The edges of scrolls.
 const CURL: Color = [214, 192, 148, 255];
 /// As far as the sea reaches.
@@ -32,7 +32,7 @@ fn fill_area(mesh: &mut Mesh, area: Area, color: Color) {
     mesh.triangles(&[[a, b, c], [a, c, d]], color);
 }
 
-fn circle(center: Point, radius: f32) -> Vec<Point> {
+pub fn circle(center: Point, radius: f32) -> Vec<Point> {
     (0..96)
         .map(|i| {
             let a = i as f32 / 96.0 * TAU;
@@ -41,7 +41,7 @@ fn circle(center: Point, radius: f32) -> Vec<Point> {
         .collect()
 }
 
-fn open_path(points: &[Point]) -> Path {
+pub fn open_path(points: &[Point]) -> Path {
     let mut builder = Path::builder();
     builder.begin(point(points[0][0], points[0][1]));
     for p in &points[1..] {

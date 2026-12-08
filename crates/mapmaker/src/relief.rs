@@ -9,6 +9,8 @@ use map_core::document::Kind;
 use map_core::geometry::{Symbol, noise, ribbon, smooth, wobble_small};
 use std::ops::Range;
 
+/// How thick the lines of icons are, compared with those on the map.
+const ICON_WEIGHT: f32 = 2.0;
 const SHADE: Color = [211, 190, 150, 255];
 
 const MOUNTAINS: [Mountain; 3] = [
@@ -110,8 +112,8 @@ const HILLS: [&[Point]; 2] = [
 pub fn pictures() -> (Mesh, Vec<Range<u32>>) {
     let mut all = Mesh::default();
     let mut ranges = Vec::new();
-    let mountains = MOUNTAINS.iter().map(mountain);
-    let hills = HILLS.iter().map(|line| hill(line));
+    let mountains = MOUNTAINS.iter().map(|shape| mountain(shape, 1.0));
+    let hills = HILLS.iter().map(|line| hill(line, 1.0));
     for mesh in std::iter::once(tree()).chain(mountains).chain(hills) {
         let start = all.indices.len() as u32;
         let base = all.vertices.len() as u32;
@@ -120,6 +122,16 @@ pub fn pictures() -> (Mesh, Vec<Range<u32>>) {
         ranges.push(start..all.indices.len() as u32);
     }
     (all, ranges)
+}
+
+/// A mountain with lines that are visible when it is small.
+pub fn mountain_icon(index: usize) -> Mesh {
+    mountain(&MOUNTAINS[index], ICON_WEIGHT)
+}
+
+/// A hill with lines that are visible when it is small.
+pub fn hill_icon(index: usize) -> Mesh {
+    hill(HILLS[index], ICON_WEIGHT)
 }
 
 /// Which of the pictures a symbol is, and its width if it is mirrored.
@@ -152,12 +164,12 @@ fn ink(mesh: &mut Mesh, line: &[Point], width: f32, seed: u64) {
 }
 
 /// A stroke that is thick at first and ends in a point.
-fn hatch(mesh: &mut Mesh, from: Point, to: Point) {
+fn hatch(mesh: &mut Mesh, from: Point, to: Point, weight: f32) {
     let middle = [(from[0] + to[0]) / 2.0 + 0.012, (from[1] + to[1]) / 2.0];
     let line = smooth(&[from, middle, to], false, 0.03);
     let last = (line.len() - 1).max(1) as f32;
     let widths: Vec<f32> = (0..line.len())
-        .map(|i| 0.022 * (1.0 - i as f32 / last).sqrt())
+        .map(|i| 0.022 * weight * (1.0 - i as f32 / last).sqrt())
         .collect();
     mesh.triangles(&ribbon(&line, &widths, false), INK);
 }
@@ -172,7 +184,7 @@ fn at_height(line: &[Point], y: f32) -> Option<Point> {
     })
 }
 
-fn mountain(shape: &Mountain) -> Mesh {
+fn mountain(shape: &Mountain, weight: f32) -> Mesh {
     let uneven = |points: &[Point]| wobble_small(points, false, 0.05, 0.014);
     let peak = std::slice::from_ref(&shape.peak);
     let outline = uneven(&[shape.left, peak, shape.right].concat());
@@ -209,14 +221,15 @@ fn mountain(shape: &Mountain) -> Mesh {
             &mut mesh,
             start,
             [start[0] - long * 0.45, (y + long).min(-0.02)],
+            weight,
         );
     }
-    ink(&mut mesh, &ridge[..visible], 0.02, 5);
-    ink(&mut mesh, &outline, 0.037, 7);
+    ink(&mut mesh, &ridge[..visible], 0.02 * weight, 5);
+    ink(&mut mesh, &outline, 0.037 * weight, 7);
     mesh
 }
 
-fn hill(points: &[Point]) -> Mesh {
+fn hill(points: &[Point], weight: f32) -> Mesh {
     let line = smooth(points, false, 0.02);
     let mut mesh = Mesh::default();
     mesh.fill(&polygon(&line), LAND);
@@ -229,9 +242,9 @@ fn hill(points: &[Point]) -> Mesh {
             (from[1] + 0.03 + long).min(-0.01),
         ];
         if from[1] + 0.06 < end[1] {
-            hatch(&mut mesh, [from[0] - 0.02, from[1] + 0.04], end);
+            hatch(&mut mesh, [from[0] - 0.02, from[1] + 0.04], end, weight);
         }
     }
-    ink(&mut mesh, &line, 0.042, 9);
+    ink(&mut mesh, &line, 0.042 * weight, 9);
     mesh
 }

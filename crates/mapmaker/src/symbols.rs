@@ -25,17 +25,48 @@ pub fn draw(mesh: &mut Mesh, style: Style, at: Point) {
             mesh,
             at,
             size: style.symbol_size(),
+            weight: 1.0,
             edge,
         };
-        match style {
-            Style::City => city(&mut pen),
-            Style::Town => town(&mut pen),
-            Style::Castle => castle(&mut pen),
-            Style::Ruins => ruins(&mut pen),
-            Style::Temple => temple(&mut pen),
-            Style::Tower => lone_tower(&mut pen),
-            Style::Marker => marker(&mut pen),
+        picture(&mut pen, style);
+    }
+}
+
+/// Draws a place's symbol with lines that are visible when it is small.
+pub fn draw_icon(mesh: &mut Mesh, style: Style, at: Point, size: f32) {
+    let mut pen = Pen {
+        mesh,
+        at,
+        size,
+        weight: 1.5,
+        edge: false,
+    };
+    match style {
+        // With fewer and larger buildings.
+        Style::City => {
+            pen.spire(0.0, -0.1, 0.34, 1.3);
+            pen.battlements(0.0, 0.0, 1.2, 0.36, 5);
+            pen.gate(0.0, 0.0, 0.26, 0.28);
+            pen.spire(-0.6, 0.0, 0.34, 0.95);
+            pen.spire(0.6, 0.0, 0.34, 0.95);
         }
+        Style::Town => {
+            pen.house(0.32, -0.1, 0.68, 0.9);
+            pen.house(-0.28, 0.0, 0.76, 0.86);
+        }
+        _ => picture(&mut pen, style),
+    }
+}
+
+fn picture(pen: &mut Pen, style: Style) {
+    match style {
+        Style::City => city(pen),
+        Style::Town => town(pen),
+        Style::Castle => castle(pen),
+        Style::Ruins => ruins(pen),
+        Style::Temple => temple(pen),
+        Style::Tower => lone_tower(pen),
+        Style::Marker => marker(pen),
     }
 }
 
@@ -85,6 +116,8 @@ struct Pen<'a> {
     mesh: &'a mut Mesh,
     at: Point,
     size: f32,
+    /// How thick lines are, compared with those on the map.
+    weight: f32,
     /// Whether the edge around the symbol is being drawn.
     edge: bool,
 }
@@ -107,7 +140,7 @@ impl Pen<'_> {
         if self.edge {
             self.mesh.stroke(path, width + 2.0 * EDGE, LAND);
         } else {
-            self.mesh.stroke(path, width, INK);
+            self.mesh.stroke(path, width * self.weight, INK);
         }
     }
 

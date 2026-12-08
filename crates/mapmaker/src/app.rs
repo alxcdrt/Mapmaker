@@ -6,6 +6,7 @@ use crate::export;
 use crate::files::{Answer, Files, Leave, Next};
 use crate::gpu::{GpuMap, GpuMeshes, MapPainter};
 use crate::mesh::{self, MapMesh};
+use crate::palette::{self, Palette, tools};
 use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 use eframe::{egui, egui_wgpu, wgpu};
 use map_core::document::{
@@ -21,25 +22,6 @@ use std::time::{Duration, Instant};
 
 /// Taking longer than this to prepare the map makes dragging jerky.
 const SLOW_UPDATE: Duration = Duration::from_millis(16);
-
-const TOOLS: [(Tool, &str, Key); 16] = [
-    (Tool::Select, "Select", Key::V),
-    (Tool::Draw(Kind::Land), "Land", Key::A),
-    (Tool::Draw(Kind::Lake), "Lake", Key::L),
-    (Tool::Draw(Kind::River), "River", Key::R),
-    (Tool::Draw(Kind::Forest), "Forest", Key::F),
-    (Tool::Draw(Kind::Mountains), "Mountains", Key::M),
-    (Tool::Draw(Kind::Hills), "Hills", Key::H),
-    (Tool::Draw(Kind::Road), "Road", Key::D),
-    (Tool::Draw(Kind::Country), "Country", Key::B),
-    (Tool::Place(Style::City), "City", Key::C),
-    (Tool::Place(Style::Town), "Town", Key::T),
-    (Tool::Place(Style::Castle), "Point of Interest", Key::P),
-    (Tool::Draw(Kind::Label), "Label", Key::N),
-    (Tool::Title, "Title", Key::I),
-    (Tool::Compass, "Compass Rose", Key::W),
-    (Tool::Draw(Kind::Border), "Border", Key::E),
-];
 
 #[derive(Clone)]
 enum Command {
@@ -80,7 +62,7 @@ fn keyboard_commands(ctx: &egui::Context) -> Vec<Command> {
             (Modifiers::NONE, Key::Delete, Command::Delete),
             (Modifiers::NONE, Key::Escape, Command::Cancel),
         ]);
-        shortcuts.extend(TOOLS.map(|(tool, _, key)| (Modifiers::NONE, key, Command::Tool(tool))));
+        shortcuts.extend(tools().map(|(tool, _, key)| (Modifiers::NONE, key, Command::Tool(tool))));
     }
     ctx.input_mut(|input| {
         shortcuts.retain(|(modifiers, key, _)| {
@@ -106,6 +88,7 @@ fn keyboard_commands(ctx: &egui::Context) -> Vec<Command> {
 
 pub struct App {
     pub canvas: Canvas,
+    palette: Palette,
     mesh: MapMesh,
     meshes: GpuMeshes,
     map: Arc<GpuMap>,
@@ -135,6 +118,7 @@ impl App {
         let painter = Arc::new(MapPainter::new(device, render_state.target_format));
         let mut app = Self {
             canvas: Canvas::new(Editor::new(document)),
+            palette: Palette::new(),
             mesh,
             meshes,
             map,
@@ -342,71 +326,6 @@ impl App {
             self.leave(leave, ctx);
         }
     }
-
-    fn toolbar(&self, ui: &mut egui::Ui) -> Option<Command> {
-        let editor = &self.canvas.editor;
-        let mut command = None;
-        ui.horizontal_wrapped(|ui| {
-            let bordered = editor.document().border().is_some();
-            for (name, hint, chosen) in [
-                ("New", "Ctrl+N", Command::New),
-                ("Open…", "Ctrl+O", Command::Open),
-                ("Save", "Ctrl+S", Command::Save),
-                ("Save As…", "Ctrl+Shift+S", Command::SaveAs),
-                (
-                    "Export PNG…",
-                    if bordered {
-                        "Save the whole map as an image"
-                    } else {
-                        "Save the visible map as an image"
-                    },
-                    Command::Export,
-                ),
-                (
-                    "Export View…",
-                    "Save only the visible part of the map as an image",
-                    Command::ExportView,
-                ),
-            ] {
-                if matches!(chosen, Command::ExportView) && !bordered {
-                    continue;
-                }
-                if ui.button(name).on_hover_text(hint).clicked() {
-                    command = Some(chosen);
-                }
-            }
-            ui.separator();
-            for (tool, name, key) in TOOLS {
-                let label = ui.selectable_label(editor.tool() == tool, name);
-                if label.on_hover_text(key.name()).clicked() {
-                    command = Some(Command::Tool(tool));
-                }
-            }
-            ui.separator();
-            for (name, hint, enabled, chosen) in [
-                (
-                    "Undo",
-                    "Ctrl+Z",
-                    editor.document().can_undo(),
-                    Command::Undo,
-                ),
-                (
-                    "Redo",
-                    "Ctrl+Y",
-                    editor.document().can_redo(),
-                    Command::Redo,
-                ),
-            ] {
-                let button = ui.add_enabled(enabled, egui::Button::new(name));
-                if button.on_hover_text(hint).clicked() {
-                    command = Some(chosen);
-                }
-            }
-            ui.separator();
-            ui.weak(format!("{:.1} ms per frame", self.frame_ms));
-        });
-        command
-    }
 }
 
 /// A line of text. Selects all of it and starts typing if `start` is set.
@@ -601,6 +520,63 @@ fn lock_field(ui: &mut egui::Ui, editor: &mut Editor, hint: &str) -> bool {
     all
 }
 
+fn toolbar(ui: &mut egui::Ui, editor: &Editor, frame_ms: f32) -> Option<Command> {
+    let mut command = None;
+    ui.horizontal_wrapped(|ui| {
+        let bordered = editor.document().border().is_some();
+        for (name, hint, chosen) in [
+            ("New", "Ctrl+N", Command::New),
+            ("Open…", "Ctrl+O", Command::Open),
+            ("Save", "Ctrl+S", Command::Save),
+            ("Save As…", "Ctrl+Shift+S", Command::SaveAs),
+            (
+                "Export PNG…",
+                if bordered {
+                    "Save the whole map as an image"
+                } else {
+                    "Save the visible map as an image"
+                },
+                Command::Export,
+            ),
+            (
+                "Export View…",
+                "Save only the visible part of the map as an image",
+                Command::ExportView,
+            ),
+        ] {
+            if matches!(chosen, Command::ExportView) && !bordered {
+                continue;
+            }
+            if ui.button(name).on_hover_text(hint).clicked() {
+                command = Some(chosen);
+            }
+        }
+        ui.separator();
+        for (name, hint, enabled, chosen) in [
+            (
+                "Undo",
+                "Ctrl+Z",
+                editor.document().can_undo(),
+                Command::Undo,
+            ),
+            (
+                "Redo",
+                "Ctrl+Y",
+                editor.document().can_redo(),
+                Command::Redo,
+            ),
+        ] {
+            let button = ui.add_enabled(enabled, egui::Button::new(name));
+            if button.on_hover_text(hint).clicked() {
+                command = Some(chosen);
+            }
+        }
+        ui.separator();
+        ui.weak(format!("{:.1} ms per frame", frame_ms));
+    });
+    command
+}
+
 /// Shows the selected object's details.
 fn object_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     ui.add_space(6.0);
@@ -675,7 +651,15 @@ impl eframe::App for App {
         if self.files.asking().is_none() {
             commands = keyboard_commands(&ctx);
         }
-        egui::Panel::top("toolbar").show(ui, |ui| commands.extend(self.toolbar(ui)));
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            commands.extend(toolbar(ui, &self.canvas.editor, self.frame_ms));
+        });
+        egui::Panel::left("tools")
+            .exact_size(palette::WIDTH)
+            .show(ui, |ui| {
+                let tool = self.palette.show(ui, self.canvas.editor.tool());
+                commands.extend(tool.map(Command::Tool));
+            });
         if let Some(message) = &self.message {
             // Over the map, so that the map does not move.
             let mut open = true;
@@ -823,13 +807,38 @@ mod tests {
             commands(&ctx, Key::D, ctrl)[..],
             [Command::Duplicate]
         ));
-        for (tool, _, key) in TOOLS {
+        for (tool, _, key) in tools() {
             let given = commands(&ctx, key, Modifiers::NONE);
             assert!(
                 matches!(given[..], [Command::Tool(t)] if t == tool),
                 "{key:?}"
             );
         }
+    }
+
+    #[test]
+    fn commands_fit_in_one_row() {
+        let mut document = Document::default();
+        let style = BorderStyle::Lines;
+        document.add(Shape::Border { style }, &[[0.0, 0.0], [900.0, 900.0]], 1.0);
+        let editor = Editor::new(document);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            let panel = egui::Panel::top("toolbar").show(ui, |ui| {
+                toolbar(ui, &editor, 100.0);
+            });
+            height = panel.response.rect.height();
+        });
+        output.textures_delta.clear();
+        assert!(height > 10.0 && height < 35.0, "{height}");
     }
 
     /// Runs a frame as the window would, and returns the commands given.
