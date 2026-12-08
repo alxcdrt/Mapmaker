@@ -62,7 +62,10 @@ impl Canvas {
     /// How far the map can be zoomed out and in.
     fn scales(&self) -> [f32; 2] {
         let usual = View::fit(MAP_SIZE, self.pixels.map(|p| p as f32)).scale;
-        [usual.min(self.fit().scale), usual * View::MAX_ZOOM]
+        [
+            usual.min(self.fit().scale) * View::MIN_ZOOM,
+            usual * View::MAX_ZOOM,
+        ]
     }
 
     /// Shows the map, drawn by `paint_map`, and handles the mouse.
@@ -521,12 +524,12 @@ mod tests {
         };
         let usual = canvas(&[]);
         let [least, most] = usual.scales();
-        assert_eq!((usual.fit().scale, least, most), (0.5, 0.5, 4.0));
+        assert_eq!((usual.fit().scale, least, most), (0.5, 0.125, 4.0));
         // Wider than usual, with the border's width on both sides.
         let wide = canvas(&[[-1000.0, 0.0], [2900.0, 1400.0]]);
         assert_eq!(wide.fit().center, [950.0, 700.0]);
         assert!((wide.fit().scale - 0.25).abs() < 1e-4);
-        assert_eq!(wide.scales(), [wide.fit().scale, most]);
+        assert_eq!(wide.scales(), [wide.fit().scale * View::MIN_ZOOM, most]);
         // A small one does not limit zooming out.
         let small = canvas(&[[100.0, 100.0], [500.0, 400.0]]);
         assert!(small.fit().scale > 1.0 && small.fit().scale < most);

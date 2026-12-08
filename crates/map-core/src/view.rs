@@ -11,7 +11,9 @@ pub struct View {
 }
 
 impl View {
+    /// Closest and farthest zoom, where 1 shows the whole map.
     pub const MAX_ZOOM: f32 = 8.0;
+    pub const MIN_ZOOM: f32 = 0.25;
 
     /// Shows a whole map of the given size in an area of `pixels`.
     pub fn fit(map_size: Point, pixels: Point) -> Self {
