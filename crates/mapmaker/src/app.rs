@@ -17,6 +17,10 @@ use map_core::view::View;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Taking longer than this to prepare the map makes dragging jerky.
+const SLOW_UPDATE: Duration = Duration::from_millis(16);
 
 const TOOLS: [(Tool, &str, Key); 16] = [
     (Tool::Select, "Select", Key::V),
@@ -37,7 +41,7 @@ const TOOLS: [(Tool, &str, Key); 16] = [
     (Tool::Draw(Kind::Border), "Border", Key::E),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Command {
     New,
     Open,
@@ -48,6 +52,10 @@ enum Command {
     Undo,
     Redo,
     Delete,
+    SelectAll,
+    Copy,
+    Paste(String),
+    Duplicate,
     Cancel,
     Tool(Tool),
 }
@@ -67,6 +75,8 @@ fn keyboard_commands(ctx: &egui::Context) -> Vec<Command> {
             (CTRL_SHIFT, Key::Z, Command::Redo),
             (Modifiers::COMMAND, Key::Z, Command::Undo),
             (Modifiers::COMMAND, Key::Y, Command::Redo),
+            (Modifiers::COMMAND, Key::A, Command::SelectAll),
+            (Modifiers::COMMAND, Key::D, Command::Duplicate),
             (Modifiers::NONE, Key::Delete, Command::Delete),
             (Modifiers::NONE, Key::Escape, Command::Cancel),
         ]);
@@ -77,7 +87,21 @@ fn keyboard_commands(ctx: &egui::Context) -> Vec<Command> {
             input.consume_shortcut(&KeyboardShortcut::new(*modifiers, *key))
         });
     });
-    shortcuts.into_iter().map(|(.., command)| command).collect()
+    let mut commands: Vec<_> = shortcuts.into_iter().map(|(.., command)| command).collect();
+    if !ctx.egui_wants_keyboard_input() {
+        // Ctrl+C and Ctrl+V do not arrive as keys.
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                match event {
+                    egui::Event::Copy => commands.push(Command::Copy),
+                    egui::Event::Paste(text) => commands.push(Command::Paste(text.clone())),
+                    _ => return true,
+                }
+                false
+            });
+        });
+    }
+    commands
 }
 
 pub struct App {
@@ -90,6 +114,9 @@ pub struct App {
     files: Files,
     title: String,
     may_close: bool,
+    /// Whether the map is drawn as it was, because the objects being moved are
+    /// too many to keep up with the mouse. Their outlines do.
+    is_behind: bool,
     frame_ms: f32,
     message: Option<String>,
     check: Option<Check>,
@@ -116,6 +143,7 @@ impl App {
             files: Files::default(),
             title: String::new(),
             may_close: false,
+            is_behind: false,
             frame_ms: 0.0,
             message: None,
             check,
@@ -126,10 +154,16 @@ impl App {
 
     /// Prepares the map's current state for drawing.
     fn update_map(&mut self) {
+        let moving = self.canvas.editor.is_moving_several();
+        if self.is_behind && moving {
+            return;
+        }
+        let start = Instant::now();
         let objects = self.canvas.editor.document().objects();
         if self.mesh.refresh(objects) {
             self.map = self.meshes.update(&self.render_state.device, &self.mesh);
         }
+        self.is_behind = moving && start.elapsed() > SLOW_UPDATE;
     }
 
     /// Exports the whole map if it has a border, or else its visible part.
@@ -176,6 +210,14 @@ impl App {
             Command::Undo => editor.undo(),
             Command::Redo => editor.redo(),
             Command::Delete => editor.delete_selected(),
+            Command::SelectAll => editor.select_all(),
+            Command::Copy => {
+                if let Some(text) = editor.copied() {
+                    ctx.copy_text(text);
+                }
+            }
+            Command::Paste(text) => self.canvas.paste(&text),
+            Command::Duplicate => self.canvas.duplicate(ctx.pixels_per_point()),
             Command::Cancel => editor.cancel(),
             Command::Tool(tool) => editor.set_tool(tool),
             _ if busy => {}
@@ -548,24 +590,45 @@ fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
     }
 }
 
+/// Locks or unlocks the selected objects. Returns whether all are locked.
+fn lock_field(ui: &mut egui::Ui, editor: &mut Editor, hint: &str) -> bool {
+    let mut all = editor.selection().all(|o| o.locked);
+    let some = editor.selection().any(|o| o.locked) && !all;
+    let field = egui::Checkbox::new(&mut all, "Locked").indeterminate(some);
+    if ui.add(field).on_hover_text(hint).changed() {
+        editor.set_locked(all);
+    }
+    all
+}
+
 /// Shows the selected object's details.
 fn object_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     ui.add_space(6.0);
     let start = editor.take_naming();
+    let count = editor.selection().count();
+    if count > 1 {
+        ui.heading(format!("{count} objects"));
+        lock_field(ui, editor, "Keep them from being moved or deleted");
+        return;
+    }
     let Some(object) = editor.selected().cloned() else {
         ui.weak("Nothing is selected.");
         return;
     };
     ui.heading(object.kind().name());
     ui.weak(format!("ID {}", object.id.0));
-    let mut locked = object.locked;
     let hint = "Keep it from being moved, reshaped or deleted";
-    if ui
-        .checkbox(&mut locked, "Locked")
-        .on_hover_text(hint)
-        .changed()
-    {
-        editor.set_locked(locked);
+    let locked = lock_field(ui, editor, hint);
+    if editor.can_select_on_it() {
+        let hint = "Also select what is mostly on it, except locked objects";
+        if ui
+            .button("Select Everything On It")
+            .on_hover_text(hint)
+            .clicked()
+        {
+            editor.select_on_it();
+            return;
+        }
     }
     let reverse = match object.kind() {
         _ if locked => None,
@@ -657,6 +720,10 @@ impl eframe::App for App {
                 }
             });
         });
+        if self.is_behind {
+            // The move may have ended.
+            ctx.request_repaint();
+        }
         self.ask(&ctx);
 
         let title = self.files.title(self.canvas.editor.document().is_unsaved());
@@ -747,6 +814,14 @@ mod tests {
         assert!(matches!(
             commands(&ctx, Key::F, Modifiers::NONE)[..],
             [Command::Tool(Tool::Draw(Kind::Forest))]
+        ));
+        assert!(matches!(
+            commands(&ctx, Key::A, ctrl)[..],
+            [Command::SelectAll]
+        ));
+        assert!(matches!(
+            commands(&ctx, Key::D, ctrl)[..],
+            [Command::Duplicate]
         ));
         for (tool, _, key) in TOOLS {
             let given = commands(&ctx, key, Modifiers::NONE);
@@ -859,6 +934,7 @@ mod tests {
         // Click all over the panel above the notes.
         for y in (20..260).step_by(8) {
             for x in (6..220).step_by(8) {
+                editor.select(Some(id));
                 let pos = egui::pos2(x as f32, y as f32);
                 for pressed in [None, Some(true), Some(false), None] {
                     panel_frame(&ctx, &mut editor, pointer(pos, pressed));
@@ -961,6 +1037,94 @@ mod tests {
             editor.undo();
         }
         assert_eq!(editor.document().objects(), before);
+    }
+
+    /// Clicks down the panel until `found`.
+    fn click_until(
+        ctx: &egui::Context,
+        editor: &mut Editor,
+        found: impl Fn(&Editor) -> bool,
+    ) -> Option<egui::Pos2> {
+        let mut places = (10..130).step_by(4).map(|y| egui::pos2(20.0, y as f32));
+        places.find(|&pos| {
+            for pressed in [None, Some(true), Some(false)] {
+                panel_frame(ctx, editor, pointer(pos, pressed));
+            }
+            found(editor)
+        })
+    }
+
+    #[test]
+    fn several_objects_can_be_changed_in_the_panel() {
+        let mut document = Document::default();
+        let land = document.add(Shape::Land, &LAND, 1.0);
+        let river = [[10.0, 10.0], [30.0, 15.0], [40.0, 30.0]];
+        let river = document.add(Shape::River, &river, 1.0);
+        let mut editor = Editor::new(document);
+        let ctx = egui::Context::default();
+        editor.select(Some(river));
+        assert!(!editor.can_select_on_it());
+        editor.select(Some(land));
+        // The checkbox comes first, so the land gets locked on the way.
+        let both = |e: &Editor| e.selection().count() == 2;
+        let found = click_until(&ctx, &mut editor, |e| {
+            e.is_selected(river) || e.selection().any(|o| o.locked)
+        });
+        assert!(found.is_some() && editor.selected().unwrap().locked);
+        editor.set_locked(false);
+        let y = found.unwrap().y as usize;
+        let button = (y + 28..130).step_by(4).find(|&y| {
+            for pressed in [None, Some(true), Some(false)] {
+                let pos = egui::pos2(20.0, y as f32);
+                panel_frame(&ctx, &mut editor, pointer(pos, pressed));
+            }
+            both(&editor)
+        });
+        assert!(button.is_some(), "there is a button");
+
+        // With only some locked, all are locked.
+        editor.select(Some(river));
+        editor.set_locked(true);
+        editor.select(Some(land));
+        editor.select_all();
+        editor.click_to_add([10.0, 10.0], 1.0);
+        assert!(both(&editor));
+        let all = |e: &Editor| e.selection().all(|o| o.locked);
+        assert!(!all(&editor));
+        let pos = click_until(&ctx, &mut editor, all).expect("there is a checkbox");
+        for pressed in [None, Some(true), Some(false)] {
+            panel_frame(&ctx, &mut editor, pointer(pos, pressed));
+        }
+        assert!(both(&editor) && !editor.selection().any(|o| o.locked));
+    }
+
+    #[test]
+    fn copying_waits_for_typing_to_end() {
+        let mut document = Document::default();
+        let id = document.add(Shape::Land, &LAND, 1.0);
+        let mut editor = Editor::new(document);
+        editor.select(Some(id));
+        let ctx = egui::Context::default();
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        let inputs = || {
+            let mut all = vec![press(Key::A, ctrl), press(Key::D, ctrl)];
+            for event in [egui::Event::Copy, egui::Event::Paste("Oz".to_owned())] {
+                all.push(egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                });
+            }
+            all
+        };
+        panel_frame(&ctx, &mut editor, Default::default());
+        for input in inputs() {
+            assert_eq!(panel_frame(&ctx, &mut editor, input), 1);
+        }
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("notes", id.0))));
+        for input in inputs() {
+            assert_eq!(panel_frame(&ctx, &mut editor, input), 0);
+        }
+        assert_eq!(editor.selected().unwrap().notes, "Oz");
     }
 
     /// Moves the pointer, and presses or releases its button if given.

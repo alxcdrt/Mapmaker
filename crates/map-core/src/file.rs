@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const EXTENSION: &str = "mapmaker";
 /// 1: land, lakes, rivers, forests and labels. 2: places.
@@ -47,14 +48,22 @@ impl fmt::Display for LoadError {
 }
 
 fn encode(map: &Document) -> serde_json::Result<String> {
+    encode_objects(map, map.objects().iter())
+}
+
+/// The text of a map file with some of a map's objects.
+pub(crate) fn encode_objects<'a>(
+    map: &Document,
+    objects: impl Iterator<Item = &'a Arc<Object>>,
+) -> serde_json::Result<String> {
     serde_json::to_string_pretty(&Contents {
         version: VERSION,
         next_id: map.next_id(),
-        objects: map.objects().iter().map(|o| o.as_ref().clone()).collect(),
+        objects: objects.map(|o| o.as_ref().clone()).collect(),
     })
 }
 
-fn decode(text: &str) -> Result<Document, LoadError> {
+pub(crate) fn decode(text: &str) -> Result<Document, LoadError> {
     let header: Header = serde_json::from_str(text).map_err(|_| LoadError::NotAMap)?;
     if header.version > VERSION {
         return Err(LoadError::Newer);

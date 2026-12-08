@@ -5,9 +5,11 @@
 use crate::Point;
 use crate::document::{
     BorderStyle, COMPASS_SIZES, CountryColor, Document, Kind, LABEL_SIZES, Object, ObjectId,
-    RoadStyle, SMALLEST_BORDER, Shape, Style,
+    RoadStyle, SMALLEST_BORDER, Shape, Style, join,
 };
+use crate::file;
 use crate::geometry::{contains, distance, distance_to_line, nearest_segment, simplify};
+use crate::label::PlacedGlyph;
 use std::sync::Arc;
 
 /// How close to a line counts as on it, in screen pixels.
@@ -48,8 +50,10 @@ enum Gesture {
     /// Adding a place or ornament here.
     Placing(Point),
     MovingPoint(usize),
-    /// From a place on the object, given relative to its anchor.
-    MovingObject(Point),
+    /// From a place on the map, and where the anchors of the objects were.
+    MovingObjects(Point, Vec<(ObjectId, Point)>),
+    /// Selecting what lies between two corners.
+    Boxing([Point; 2]),
     /// From a place on the name, given relative to its start.
     MovingName(Point),
 }
@@ -57,7 +61,7 @@ enum Gesture {
 pub struct Editor {
     document: Document,
     tool: Tool,
-    selection: Option<ObjectId>,
+    selection: Vec<ObjectId>,
     gesture: Gesture,
     /// Whether a new object is waiting to be named.
     naming: bool,
@@ -74,7 +78,7 @@ impl Editor {
         Self {
             document,
             tool: Tool::Select,
-            selection: None,
+            selection: Vec::new(),
             gesture: Gesture::None,
             naming: false,
         }
@@ -98,8 +102,22 @@ impl Editor {
         self.tool
     }
 
+    /// The selected object, if there is only one.
     pub fn selected(&self) -> Option<&Arc<Object>> {
-        self.selection.and_then(|id| self.document.get(id))
+        match self.selection[..] {
+            [id] => self.document.get(id),
+            _ => None,
+        }
+    }
+
+    /// All selected objects, in the map's order.
+    pub fn selection(&self) -> impl Iterator<Item = &Arc<Object>> {
+        let objects = self.document.objects().iter();
+        objects.filter(|o| self.is_selected(o.id))
+    }
+
+    pub fn is_selected(&self, id: ObjectId) -> bool {
+        self.selection.contains(&id)
     }
 
     /// The selected object, unless it is locked.
@@ -115,6 +133,19 @@ impl Editor {
         }
     }
 
+    /// Two corners of the box being dragged to select what is inside.
+    pub fn boxing(&self) -> Option<[Point; 2]> {
+        match self.gesture {
+            Gesture::Boxing(corners) => Some(corners),
+            _ => None,
+        }
+    }
+
+    /// Whether several objects are being moved.
+    pub fn is_moving_several(&self) -> bool {
+        matches!(&self.gesture, Gesture::MovingObjects(_, anchors) if anchors.len() > 1)
+    }
+
     /// Whether the mouse is being used to draw or move something.
     pub fn is_busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
@@ -128,7 +159,57 @@ impl Editor {
 
     pub fn select(&mut self, id: Option<ObjectId>) {
         self.document.commit();
-        self.selection = id;
+        self.selection = id.into_iter().collect();
+    }
+
+    /// Selects everything that is not locked.
+    pub fn select_all(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.document.commit();
+        self.tool = Tool::Select;
+        let objects = self.document.objects().iter();
+        self.selection = objects.filter(|o| !o.locked).map(|o| o.id).collect();
+    }
+
+    /// Whether the selected object can have others on it.
+    pub fn can_select_on_it(&self) -> bool {
+        self.selected()
+            .is_some_and(|o| matches!(o.kind(), Kind::Land | Kind::Country))
+    }
+
+    /// Selects the selected land or country with everything that is mostly on
+    /// it, except what is locked.
+    pub fn select_on_it(&mut self) {
+        let Some(area) = self.selected().cloned() else {
+            return;
+        };
+        if !self.can_select_on_it() || self.is_busy() {
+            return;
+        }
+        let (outline, extent) = (area.line(), area.extent());
+        let objects = self.document.objects().iter().filter(|o| !o.locked);
+        let on_it = objects.filter(|o| {
+            o.id == area.id || (o.kind() != Kind::Border && is_mostly_on(o, &outline, extent))
+        });
+        let ids: Vec<ObjectId> = on_it.map(|o| o.id).collect();
+        self.document.commit();
+        if !ids.is_empty() {
+            self.tool = Tool::Select;
+            self.selection = ids;
+        }
+    }
+
+    /// Starts a drag that adds what is in a box to the selection. Returns false
+    /// if the tool does not select.
+    pub fn press_to_box(&mut self, p: Point) -> bool {
+        if self.tool != Tool::Select {
+            return false;
+        }
+        self.document.commit();
+        self.gesture = Gesture::Boxing([p, p]);
+        true
     }
 
     /// Starts a drag. Returns false if it should pan the map instead.
@@ -144,6 +225,15 @@ impl Editor {
 
     /// Starts moving the selected object or part of it, if `p` is on it.
     fn grab(&mut self, p: Point, scale: f32) -> bool {
+        if self.selection.len() > 1 {
+            let on_it = self
+                .selection()
+                .any(|o| !o.locked && is_on_any_part(o, p, scale));
+            if on_it {
+                self.gesture = self.moving(p);
+            }
+            return on_it;
+        }
         let Some(object) = self.unlocked() else {
             return false;
         };
@@ -160,15 +250,18 @@ impl Editor {
         {
             let p = object.from_map(p);
             Gesture::MovingName([p[0] - name_offset[0], p[1] - name_offset[1]])
-        } else if is_on(object, p, scale)
-            || is_on_text(object, p, scale)
-            || is_on_line(object, p, scale)
-        {
-            Gesture::MovingObject(object.from_map(p))
+        } else if is_on_any_part(object, p, scale) {
+            self.moving(p)
         } else {
             return false;
         };
         true
+    }
+
+    /// The drag that moves all selected objects from `p`.
+    fn moving(&self, p: Point) -> Gesture {
+        let unlocked = self.selection().filter(|o| !o.locked);
+        Gesture::MovingObjects(p, unlocked.map(|o| (o.id, o.anchor)).collect())
     }
 
     /// Continues a drag.
@@ -194,6 +287,20 @@ impl Editor {
                 *position = p;
                 return;
             }
+            (Gesture::Boxing(corners), _) => {
+                corners[1] = p;
+                return;
+            }
+            (Gesture::MovingObjects(from, anchors), _) => {
+                for (id, anchor) in anchors {
+                    if let Some(object) = self.document.get(*id) {
+                        let mut object = object.as_ref().clone();
+                        object.anchor = std::array::from_fn(|k| anchor[k] + (p[k] - from[k]));
+                        self.document.replace(object);
+                    }
+                }
+                return;
+            }
             (Gesture::MovingName(grabbed), Some(object)) => {
                 let p = object.from_map(p);
                 if let Shape::Place { name_offset, .. } | Shape::Country { name_offset, .. } =
@@ -203,9 +310,6 @@ impl Editor {
                 }
             }
             (Gesture::MovingPoint(index), Some(object)) => object.move_handle(*index, p),
-            (Gesture::MovingObject(grabbed), Some(object)) => {
-                object.anchor = [p[0] - grabbed[0], p[1] - grabbed[1]];
-            }
             _ => return,
         }
         if let Some(object) = object {
@@ -218,9 +322,23 @@ impl Editor {
         match std::mem::replace(&mut self.gesture, Gesture::None) {
             Gesture::Drawing(points) => self.finish_drawing(&points, scale),
             Gesture::Placing(p) => self.add_at(p, scale),
+            Gesture::Boxing(corners) => self.add_box(corners),
             _ => {}
         }
         self.document.commit();
+    }
+
+    /// Adds what is entirely in a box to the selection.
+    fn add_box(&mut self, [a, b]: [Point; 2]) {
+        let area = join([a, a], [b, b]);
+        for object in self.document.objects() {
+            if !object.locked
+                && !self.selection.contains(&object.id)
+                && object.extent().iter().all(|&p| is_in_box(area, p, 0.0))
+            {
+                self.selection.push(object.id);
+            }
+        }
     }
 
     fn add_at(&mut self, p: Point, scale: f32) {
@@ -243,7 +361,7 @@ impl Editor {
             Tool::Select | Tool::Draw(_) => return,
         };
         self.naming = self.tool != Tool::Compass;
-        self.selection = Some(self.document.add(shape, &[p], 1.0));
+        self.selection = vec![self.document.add(shape, &[p], 1.0)];
     }
 
     /// Draws the map's border, or moves the one it has.
@@ -253,7 +371,7 @@ impl Editor {
         }
         if let Some(border) = self.document.border() {
             let mut border = border.as_ref().clone();
-            self.selection = Some(border.id);
+            self.selection = vec![border.id];
             if !border.locked {
                 border.set_corners(a, b);
                 self.document.replace(border);
@@ -261,7 +379,7 @@ impl Editor {
         } else {
             let style = BorderStyle::Ornate;
             let border = Shape::Border { style };
-            self.selection = Some(self.document.add(border, &[a, b], 1.0));
+            self.selection = vec![self.document.add(border, &[a, b], 1.0)];
         }
     }
 
@@ -312,13 +430,13 @@ impl Editor {
                 }
             }
             Kind::Country => {
-                self.selection = Some(self.document.add_country(&points, fineness));
+                self.selection = vec![self.document.add_country(&points, fineness)];
                 self.naming = true;
                 return;
             }
             Kind::Place | Kind::Border | Kind::Compass | Kind::Title => return,
         };
-        self.selection = Some(self.document.add(shape, &points, fineness));
+        self.selection = vec![self.document.add(shape, &points, fineness)];
     }
 
     /// Selects what is at `p`.
@@ -333,18 +451,36 @@ impl Editor {
         {
             return;
         }
+        self.select(self.object_at(p, scale));
+    }
+
+    /// Adds what is at `p` to the selection, or takes it out.
+    pub fn click_to_add(&mut self, p: Point, scale: f32) {
+        if self.tool != Tool::Select {
+            return;
+        }
+        self.document.commit();
+        let Some(id) = self.object_at(p, scale) else {
+            return;
+        };
+        if self.is_selected(id) {
+            self.selection.retain(|&s| s != id);
+        } else {
+            self.selection.push(id);
+        }
+    }
+
+    /// The frontmost object at `p`.
+    fn object_at(&self, p: Point, scale: f32) -> Option<ObjectId> {
         if let Some(border) = self.document.border() {
             if is_on(border, p, scale) {
-                let id = border.id;
-                self.select(Some(id));
-                return;
+                return Some(border.id);
             }
             if !border
                 .border_box()
                 .is_some_and(|area| is_in_box(area, p, 0.0))
             {
-                self.select(None);
-                return;
+                return None;
             }
         }
         let title = self.first_on(Kind::Title, p, scale);
@@ -361,8 +497,7 @@ impl Editor {
             .or(symbol.map(|o| o.id))
             .or_else(|| self.first_on(Kind::Compass, p, scale));
         if in_front.is_some() {
-            self.select(in_front);
-            return;
+            return in_front;
         }
         let areas = [
             Kind::Forest,
@@ -371,14 +506,12 @@ impl Editor {
             Kind::River,
             Kind::Lake,
         ];
-        let hit = self
-            .first_on(Kind::Road, p, scale)
+        self.first_on(Kind::Road, p, scale)
             .or_else(|| self.border_at(p, scale))
             .or_else(|| areas.iter().find_map(|&k| self.first_on(k, p, scale)))
             .or_else(|| self.coast_at(p, scale))
             .or_else(|| self.country_at(p))
-            .or_else(|| self.first_on(Kind::Land, p, scale));
-        self.select(hit);
+            .or_else(|| self.first_on(Kind::Land, p, scale))
     }
 
     /// Objects of a kind, frontmost first.
@@ -479,12 +612,54 @@ impl Editor {
         if self.is_busy() {
             return;
         }
-        if let Some(id) = self.unlocked().map(|o| o.id) {
-            self.selection = None;
-            self.document.commit();
+        self.document.commit();
+        let unlocked = self.selection().filter(|o| !o.locked).map(|o| o.id);
+        for id in unlocked.collect::<Vec<_>>() {
             self.document.remove(id);
-            self.document.commit();
         }
+        self.document.commit();
+        self.forget_missing();
+    }
+
+    /// The selected objects as text to paste, if any can be copied.
+    pub fn copied(&self) -> Option<String> {
+        let objects = || self.selection().filter(|o| o.kind() != Kind::Border);
+        objects().next()?;
+        file::encode_objects(&self.document, objects()).ok()
+    }
+
+    /// Adds the objects in text given by `copied`, with their middle at `p`.
+    pub fn paste(&mut self, text: &str, p: Point) {
+        let Ok(source) = file::decode(text) else {
+            return;
+        };
+        let objects = source.objects();
+        let copyable = objects.iter().filter(|o| o.kind() != Kind::Border);
+        if let Some([min, max]) = copyable.map(|o| o.extent()).reduce(join) {
+            let by = std::array::from_fn(|k| p[k] - (min[k] + max[k]) / 2.0);
+            self.add_copies(objects, by);
+        }
+    }
+
+    /// Copies the selected objects to a place nearby.
+    pub fn duplicate(&mut self, by: Point) {
+        let objects: Vec<_> = self.selection().cloned().collect();
+        self.add_copies(&objects, by);
+    }
+
+    /// Adds copies of objects other than borders, and selects them.
+    fn add_copies(&mut self, objects: &[Arc<Object>], by: Point) {
+        if self.is_busy() || objects.iter().all(|o| o.kind() == Kind::Border) {
+            return;
+        }
+        self.document.commit();
+        self.tool = Tool::Select;
+        self.selection = objects
+            .iter()
+            .filter(|o| o.kind() != Kind::Border)
+            .map(|o| self.document.add_copy(o, by))
+            .collect();
+        self.document.commit();
     }
 
     /// Reverses the selected river or label.
@@ -502,18 +677,18 @@ impl Editor {
         self.document.commit();
     }
 
-    /// Locks or unlocks the selected object.
+    /// Locks or unlocks the selected objects.
     pub fn set_locked(&mut self, locked: bool) {
         if self.is_busy() {
             return;
         }
-        if let Some(object) = self.selected() {
+        self.document.commit();
+        for object in self.selection().cloned().collect::<Vec<_>>() {
             let mut object = object.as_ref().clone();
             object.locked = locked;
-            self.document.commit();
             self.document.replace(object);
-            self.document.commit();
         }
+        self.document.commit();
     }
 
     /// Changes the selected object's notes, as part of one step that ends
@@ -596,7 +771,7 @@ impl Editor {
 
     /// Gives the selected country the land it shares with others.
     pub fn bring_to_front(&mut self) {
-        if let Some(id) = self.selection
+        if let Some(id) = self.selected().map(|o| o.id)
             && self.can_bring_to_front()
             && !self.is_busy()
         {
@@ -627,9 +802,8 @@ impl Editor {
     }
 
     fn forget_missing(&mut self) {
-        if self.selected().is_none() {
-            self.selection = None;
-        }
+        let document = &self.document;
+        self.selection.retain(|&id| document.get(id).is_some());
     }
 
     /// Notes that the map has been saved.
@@ -709,6 +883,46 @@ fn is_on_line(object: &Object, p: Point, scale: f32) -> bool {
     !object.kind().is_point()
         && may_be_near(object, p, reach)
         && distance_to_line(&object.line(), object.kind().is_area(), p) <= reach
+}
+
+/// Whether dragging an object from `p` moves it.
+fn is_on_any_part(object: &Object, p: Point, scale: f32) -> bool {
+    is_on(object, p, scale) || is_on_text(object, p, scale) || is_on_line(object, p, scale)
+}
+
+/// Whether more than half of an object is inside an outline with the given
+/// extent.
+fn is_mostly_on(object: &Object, outline: &[Point], extent: [Point; 2]) -> bool {
+    /// How many positions to test along a line, or across an area.
+    const LINE_TESTS: usize = 100;
+    const GRID: usize = 16;
+    let own = object.extent();
+    if (0..2).any(|k| own[0][k] > extent[1][k] || own[1][k] < extent[0][k]) {
+        return false;
+    }
+    let grid = (0..GRID * GRID).map(|i| -> Point {
+        let cell = [i % GRID, i / GRID].map(|c| (c as f32 + 0.5) / GRID as f32);
+        std::array::from_fn(|k| own[0][k] + (own[1][k] - own[0][k]) * cell[k])
+    });
+    let mut parts: Vec<Point> = if object.kind().is_point() {
+        grid.collect()
+    } else if object.kind().is_area() {
+        let line = object.line();
+        grid.filter(|&p| contains(&line, p)).collect()
+    } else {
+        let middle = |g: &PlacedGlyph| {
+            let corners = g.corners();
+            std::array::from_fn(|k| corners.iter().map(|c| c[k]).sum::<f32>() / 4.0)
+        };
+        object.lettering().iter().map(middle).collect()
+    };
+    if parts.is_empty() {
+        let line = object.line();
+        let stride = (line.len() / LINE_TESTS).max(1);
+        parts = line.into_iter().step_by(stride).collect();
+    }
+    let inside = parts.iter().filter(|&&p| contains(outline, p)).count();
+    inside * 2 > parts.len()
 }
 
 /// Whether `p` is on an area, a line, a symbol or a border.
@@ -1994,5 +2208,312 @@ mod tests {
             let object = editor.selected().unwrap();
             assert!(object.locked && object.shape == shape);
         }
+    }
+
+    fn ids(editor: &Editor) -> Vec<ObjectId> {
+        editor.selection().map(|o| o.id).collect()
+    }
+
+    /// Land, a forest and a town on it, and a distant river, none selected.
+    fn several() -> (Editor, [ObjectId; 4]) {
+        let mut map = Document::default();
+        let land = map.add(Shape::Land, &SQUARE[..4], 1.0);
+        let wood = [
+            [150.0, 150.0],
+            [300.0, 150.0],
+            [300.0, 300.0],
+            [150.0, 300.0],
+        ];
+        let forest = map.add(Shape::Forest, &wood, 1.0);
+        let town = Shape::Place {
+            style: Style::Town,
+            name: "Harbor".to_owned(),
+            name_offset: [60.0, 0.0],
+        };
+        let town = map.add(town, &[[460.0, 400.0]], 1.0);
+        let river = map.add(Shape::River, &[[900.0, 100.0], [1100.0, 300.0]], 1.0);
+        map.commit();
+        (Editor::new(map), [land, forest, town, river])
+    }
+
+    #[test]
+    fn several_objects_are_selected() {
+        let (mut editor, [land, forest, town, river]) = several();
+        editor.click_to_add([200.0, 200.0], 1.0);
+        assert_eq!(editor.selected().unwrap().id, forest);
+        editor.click_to_add([460.0, 400.0], 1.0);
+        assert_eq!(ids(&editor), [forest, town]);
+        assert!(editor.selected().is_none());
+        editor.click_to_add([1500.0, 900.0], 1.0);
+        assert_eq!(ids(&editor), [forest, town]);
+        editor.click_to_add([200.0, 200.0], 1.0);
+        assert_eq!(ids(&editor), [town]);
+        editor.set_locked(true);
+        // Other tools do not select.
+        editor.set_tool(Tool::Draw(Kind::Lake));
+        editor.click_to_add([200.0, 200.0], 1.0);
+        assert_eq!(ids(&editor), [town]);
+        editor.select_all();
+        assert_eq!(editor.tool(), Tool::Select);
+        assert_eq!(ids(&editor), [land, forest, river]);
+        editor.click_to_add([460.0, 400.0], 1.0);
+        assert_eq!(ids(&editor), [land, forest, town, river]);
+        editor.click([200.0, 200.0], 1.0);
+        assert_eq!(ids(&editor), [forest]);
+        editor.cancel();
+        assert!(ids(&editor).is_empty());
+    }
+
+    #[test]
+    fn undoing_keeps_the_rest_of_the_selection() {
+        let (mut editor, all) = several();
+        let lake = draw(&mut editor, Kind::Lake, &SQUARE);
+        editor.select_all();
+        assert!(editor.is_selected(lake));
+        editor.undo();
+        assert_eq!(ids(&editor), all);
+    }
+
+    #[test]
+    fn several_objects_move_together() {
+        let (mut editor, [_, _, town, river]) = several();
+        editor.select(Some(river));
+        editor.set_locked(true);
+        let before = editor.document().objects().to_vec();
+        editor.select_all();
+        editor.click_to_add([900.0, 100.0], 1.0);
+        assert_eq!(ids(&editor).len(), 4);
+        assert!(!editor.press([900.0, 100.0], 1.0), "a locked object pans");
+        assert!(!editor.press([700.0, 700.0], 1.0), "the sea pans");
+        // From a point, the middle and a name.
+        let corner = before[0].map_points()[2];
+        for from in [corner, [400.0, 200.0], letter(&editor, town)] {
+            drag_by(&mut editor, from, [30.0, 20.0]);
+            for (old, new) in before.iter().zip(editor.document().objects()) {
+                let by = if old.id == river {
+                    [0.0; 2]
+                } else {
+                    [30.0, 20.0]
+                };
+                let to = old.anchor;
+                let to = [to[0] + by[0], to[1] + by[1]];
+                assert!(distance(new.anchor, to) < 1e-3, "{from:?}");
+                assert!(new.points == old.points && new.shape == old.shape);
+            }
+            editor.undo();
+            assert_eq!(editor.document().objects(), before);
+        }
+        // Points cannot be added or removed.
+        editor.double_click(before[0].line()[20], 1.0);
+        editor.right_click(corner, 1.0);
+        editor.reverse_selected();
+        assert!(editor.press(corner, 1.0));
+        editor.drag([900.0, 900.0], 1.0);
+        editor.cancel();
+        editor.release(1.0);
+        assert_eq!(editor.document().objects(), before);
+        assert_eq!(ids(&editor).len(), 4);
+    }
+
+    #[test]
+    fn several_objects_are_deleted_and_locked() {
+        let (mut editor, [land, forest, town, river]) = several();
+        let before = editor.document().objects().to_vec();
+        editor.select_all();
+        editor.set_locked(true);
+        assert!(editor.document().objects().iter().all(|o| o.locked));
+        editor.delete_selected();
+        assert_eq!(ids(&editor), [land, forest, town, river]);
+        editor.undo();
+        assert_eq!(editor.document().objects(), before);
+
+        editor.select(Some(land));
+        editor.set_locked(true);
+        let before = editor.document().objects().to_vec();
+        editor.select_all();
+        editor.click_to_add([400.0, 200.0], 1.0);
+        assert_eq!(ids(&editor), [land, forest, town, river]);
+        editor.delete_selected();
+        assert_eq!(kinds(&editor), [Kind::Land]);
+        assert_eq!(ids(&editor), [land]);
+        editor.undo();
+        assert_eq!(editor.document().objects(), before);
+    }
+
+    fn select_box(editor: &mut Editor, a: Point, b: Point) {
+        assert!(editor.press_to_box(a));
+        editor.drag(b, 1.0);
+        assert_eq!(editor.boxing(), Some([a, b]));
+        editor.release(1.0);
+    }
+
+    #[test]
+    fn boxes_select_what_is_inside() {
+        let (mut editor, [land, forest, town, river]) = several();
+        // The town's name sticks out, and so does the land.
+        select_box(&mut editor, [530.0, 480.0], [120.0, 120.0]);
+        assert_eq!(ids(&editor), [forest, town]);
+        // Adds to the selection, and crossing is not enough.
+        select_box(&mut editor, [850.0, 50.0], [1000.0, 350.0]);
+        assert_eq!(ids(&editor), [forest, town]);
+        select_box(&mut editor, [850.0, 50.0], [1150.0, 350.0]);
+        assert_eq!(ids(&editor), [forest, town, river]);
+        editor.press_to_box([0.0, 0.0]);
+        editor.drag([2000.0, 2000.0], 1.0);
+        editor.cancel();
+        editor.release(1.0);
+        assert_eq!(ids(&editor), [forest, town, river]);
+        editor.select(Some(land));
+        editor.set_locked(true);
+        editor.select(None);
+        select_box(&mut editor, [-50.0, -50.0], [600.0, 600.0]);
+        assert_eq!(ids(&editor), [forest, town]);
+        editor.set_tool(Tool::Draw(Kind::Land));
+        assert!(!editor.press_to_box([0.0, 0.0]));
+
+        for (mut editor, _) in lockable() {
+            let object = editor.selected().unwrap().clone();
+            let [min, max] = object.extent();
+            editor.select(None);
+            select_box(&mut editor, min.map(|v| v + 1.0), max);
+            assert!(ids(&editor).is_empty(), "{:?}", object.kind());
+            select_box(&mut editor, min, max);
+            assert_eq!(ids(&editor), [object.id], "{:?}", object.kind());
+        }
+    }
+
+    #[test]
+    fn everything_on_land_is_selected() {
+        let (mut editor, [land, forest, town, _]) = several();
+        // Past the coast, to another island, and entirely on land.
+        let line = [[300.0, 350.0], [400.0, 340.0], [560.0, 350.0]];
+        let river = draw(&mut editor, Kind::River, &line);
+        let line = [[400.0, 250.0], [600.0, 240.0], [900.0, 250.0]];
+        let far = draw(&mut editor, Kind::Road, &line);
+        let line = [[200.0, 400.0], [300.0, 450.0], [400.0, 450.0]];
+        let near = draw(&mut editor, Kind::Road, &line);
+        let outline = SQUARE.map(|p| [p[0] - 40.0, p[1]]);
+        let country = draw(&mut editor, Kind::Country, &outline);
+        let outline = SQUARE.map(|p| p.map(|v| v * 2.0 - 150.0));
+        let empire = draw(&mut editor, Kind::Country, &outline);
+        let name = label(&mut editor, [150.0, 350.0], [350.0, 350.0]);
+        let sea = label(&mut editor, [480.0, 600.0], [900.0, 600.0]);
+        editor.set_tool(Tool::Draw(Kind::Border));
+        drag_by(&mut editor, [-100.0, -100.0], [2000.0, 1500.0]);
+        editor.set_tool(Tool::Select);
+        assert!(!editor.can_select_on_it(), "the border is selected");
+        editor.select(Some(land));
+        editor.select_on_it();
+        let on_it = [land, forest, town, river, near, country, name];
+        assert_eq!(ids(&editor), on_it);
+        assert!(![far, empire, sea].iter().any(|&id| editor.is_selected(id)));
+        assert!(!editor.can_select_on_it(), "several are selected");
+        // A country can have land on it.
+        editor.select(Some(empire));
+        editor.select_on_it();
+        assert!(editor.is_selected(land) && editor.is_selected(town));
+
+        // What is locked is left out.
+        for id in [forest, land] {
+            editor.select(Some(id));
+            editor.set_locked(true);
+        }
+        editor.select_on_it();
+        assert_eq!(ids(&editor), [town, river, near, country, name]);
+        let mut editor = Editor::default();
+        let land = draw(&mut editor, Kind::Land, &SQUARE);
+        editor.set_locked(true);
+        editor.select_on_it();
+        assert_eq!(ids(&editor), [land]);
+    }
+
+    #[test]
+    fn objects_are_copied_and_pasted() {
+        let (mut editor, all) = several();
+        editor.select(Some(all[1]));
+        editor.set_notes("Dark".to_owned());
+        editor.set_locked(true);
+        editor.set_tool(Tool::Draw(Kind::Border));
+        drag_by(&mut editor, [-100.0, -100.0], [2000.0, 1500.0]);
+        editor.set_tool(Tool::Select);
+        assert_eq!(editor.copied(), None);
+        editor.select_all();
+        editor.click_to_add([200.0, 200.0], 1.0);
+        assert_eq!(ids(&editor).len(), 5);
+        let text = editor.copied().unwrap();
+        let originals = editor.document().objects()[..4].to_vec();
+        // Into the same map and into another.
+        for mut editor in [editor, Editor::default()] {
+            editor.set_tool(Tool::Draw(Kind::Land));
+            let before = editor.document().objects().to_vec();
+            editor.paste(&text, [3000.0, 2000.0]);
+            assert_eq!(editor.tool(), Tool::Select);
+            let copies: Vec<_> = editor.selection().cloned().collect();
+            assert_eq!(editor.document().objects()[before.len()..], copies);
+            let [min, max] = copies.iter().map(|o| o.extent()).reduce(join).unwrap();
+            let middle = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0];
+            assert!(distance(middle, [3000.0, 2000.0]) < 0.1, "{middle:?}");
+            let by = originals[0].from_map(copies[0].anchor);
+            assert_eq!(copies.len(), originals.len());
+            for (copy, original) in copies.iter().zip(&originals) {
+                let expected = Object {
+                    id: copy.id,
+                    anchor: copy.anchor,
+                    locked: false,
+                    ..original.as_ref().clone()
+                };
+                assert_eq!(**copy, expected);
+                assert!(distance(copy.anchor, original.to_map(by)) < 1e-2);
+                assert!(before.iter().all(|o| o.id != copy.id));
+            }
+            // They can be dragged at once, but nothing is pasted meanwhile.
+            let on_it = copies[0].line()[0];
+            if editor.document().border().is_none() {
+                assert!(editor.press(on_it, 1.0));
+                editor.paste(&text, [0.0, 0.0]);
+                editor.cancel();
+            }
+            editor.undo();
+            assert_eq!(editor.document().objects(), before);
+
+            let newer = text.replace("\"version\": 5", "\"version\": 6");
+            assert_ne!(newer, text);
+            let empty = file::encode_objects(&Document::default(), [].iter()).unwrap();
+            for wrong in [
+                "",
+                "Hello",
+                "{\"version\": 5}",
+                &text[..200],
+                &newer,
+                &empty,
+            ] {
+                editor.paste(wrong, [0.0, 0.0]);
+            }
+            assert_eq!(editor.document().objects(), before);
+            editor.select(None);
+            assert_eq!(editor.copied(), None);
+        }
+    }
+
+    #[test]
+    fn objects_are_duplicated() {
+        let (mut editor, [_, forest, ..]) = several();
+        editor.duplicate([20.0, 20.0]);
+        assert_eq!(kinds(&editor).len(), 4);
+        editor.select(Some(forest));
+        editor.set_locked(true);
+        let original = editor.selected().unwrap().clone();
+        editor.duplicate([20.0, 20.0]);
+        let copy = editor.selected().unwrap();
+        assert!(copy.id != forest && !copy.locked && copy.kind() == Kind::Forest);
+        assert_eq!(copy.anchor, original.to_map([20.0, 20.0]));
+        assert_eq!(copy.symbols().len(), original.symbols().len());
+        editor.undo();
+        assert_eq!(kinds(&editor).len(), 4);
+
+        let mut editor = framed(Document::default());
+        editor.duplicate([20.0, 20.0]);
+        assert_eq!(kinds(&editor), [Kind::Border]);
+        assert!(editor.selected().is_some());
     }
 }

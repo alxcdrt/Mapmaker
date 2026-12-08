@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Stroke};
 use map_core::Point;
-use map_core::document::{Kind, MAP_SIZE};
+use map_core::document::{Kind, MAP_SIZE, Object};
 use map_core::editor::{Editor, Tool};
 use map_core::view::View;
 
@@ -10,6 +10,9 @@ const FAINT: Color32 = Color32::from_rgb(150, 125, 100);
 const HIGHLIGHT: Color32 = Color32::from_rgb(190, 60, 30);
 /// The selection, if it is locked.
 const LOCKED: Color32 = Color32::from_rgb(40, 90, 190);
+
+/// How far duplicates are from their originals, in points on screen.
+const DUPLICATE_OFFSET: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -25,6 +28,8 @@ pub struct Canvas {
     pub view: Option<View>,
     /// Size on screen.
     pub pixels: [u32; 2],
+    /// Where the mouse is on the map.
+    cursor: Option<Point>,
     drag: Drag,
     /// Whether something was being typed at the end of the last frame.
     typing: bool,
@@ -36,6 +41,7 @@ impl Canvas {
             editor,
             view: None,
             pixels: [1, 1],
+            cursor: None,
             drag: Drag::None,
             typing: false,
         }
@@ -70,6 +76,22 @@ impl Canvas {
         ]
     }
 
+    /// Pastes objects at the mouse, or else in the middle.
+    pub fn paste(&mut self, text: &str) {
+        let middle = self.view.map(|v| v.center);
+        if let Some(p) = self.cursor.or(middle) {
+            self.editor.paste(text, p);
+        }
+    }
+
+    /// Duplicates the selected objects, with `ratio` pixels per point.
+    pub fn duplicate(&mut self, ratio: f32) {
+        if let Some(view) = self.view {
+            self.editor
+                .duplicate([DUPLICATE_OFFSET * ratio / view.scale; 2]);
+        }
+    }
+
     /// Shows the map, drawn by `paint_map`, and handles the mouse.
     pub fn show(&mut self, ui: &mut egui::Ui, paint_map: impl FnOnce(&egui::Painter, Rect, &Self)) {
         let (rect, response) =
@@ -94,9 +116,11 @@ impl Canvas {
         };
         // Distances to aim at are the same size on every monitor.
         let scale = view.scale / ratio;
-        let (origin, position, space) = ui.input(|i| {
+        let (origin, position, space, shift) = ui.input(|i| {
             let space = i.key_down(egui::Key::Space);
-            (i.pointer.press_origin(), i.pointer.interact_pos(), space)
+            let pointer = &i.pointer;
+            let shift = i.modifiers.shift;
+            (pointer.press_origin(), pointer.interact_pos(), space, shift)
         });
         let (pressed, released) =
             ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
@@ -127,7 +151,9 @@ impl Canvas {
         } else if response.drag_started_by(PointerButton::Primary)
             && let Some(origin) = origin
         {
-            let edits = !space && self.editor.press(to_map(&view, origin), scale);
+            let p = to_map(&view, origin);
+            let edits =
+                !space && ((shift && self.editor.press_to_box(p)) || self.editor.press(p, scale));
             self.drag = if edits { Drag::Edit } else { Drag::Pan };
         }
         if response.dragged() {
@@ -154,7 +180,9 @@ impl Canvas {
             && !space
         {
             let p = to_map(&view, position);
-            if response.double_clicked() {
+            if shift && response.clicked() {
+                self.editor.click_to_add(p, scale);
+            } else if response.double_clicked() {
                 self.editor.double_click(p, scale);
             } else if response.clicked() {
                 self.editor.click(p, scale);
@@ -163,6 +191,7 @@ impl Canvas {
             }
         }
         self.view = Some(view);
+        self.cursor = response.hover_pos().map(|p| to_map(&view, p));
         if self.editor.is_naming() {
             // The panel gives its text field the focus.
             ui.ctx().request_repaint();
@@ -186,9 +215,8 @@ impl Canvas {
             let offset = egui::vec2(p[0] - view.center[0], p[1] - view.center[1]);
             rect.center() + offset * (view.scale / ratio)
         };
-        let selected = self.editor.selected();
         for object in self.editor.document().objects() {
-            if object.is_blank_label() && selected.is_none_or(|s| s.id != object.id) {
+            if object.is_blank_label() && !self.editor.is_selected(object.id) {
                 let line = object
                     .line()
                     .into_iter()
@@ -198,52 +226,67 @@ impl Canvas {
                 painter.line(line, Stroke::new(1.5, FAINT));
             }
         }
-        let stroke = match selected {
-            Some(object) if object.locked => Stroke::new(2.0, LOCKED),
-            _ => Stroke::new(1.5, HIGHLIGHT),
-        };
         if let Some(points) = self.editor.drawing() {
             let line = points.iter().map(|&p| to_screen(p)).collect();
             painter.line(line, Stroke::new(2.0, HIGHLIGHT));
-        } else if let Some(object) = selected
-            && let Some(symbol) = object.symbol_box()
+            return;
+        }
+        for object in self.editor.selection() {
+            paint_selected(painter, object, to_screen);
+        }
+        if let Some(object) = self.editor.selected()
+            && !object.locked
         {
-            let mut boxes = vec![Rect::from_points(&symbol.map(to_screen))];
-            let letters = object.lettering();
-            if object.kind() == Kind::Place && !letters.is_empty() {
-                let corners: Vec<Pos2> = letters
-                    .iter()
-                    .flat_map(|g| g.corners().map(to_screen))
-                    .collect();
-                boxes.push(Rect::from_points(&corners));
-            }
-            for shape in boxes {
-                painter.rect_stroke(shape.expand(2.0), 3.0, stroke, egui::StrokeKind::Outside);
-            }
-        } else if let Some(object) = selected {
-            let step = if object.kind() == Kind::Border { 1 } else { 2 };
-            let line = object
-                .line()
-                .into_iter()
-                .step_by(step)
-                .map(to_screen)
-                .collect();
-            painter.add(if object.kind().is_area() {
-                egui::Shape::closed_line(line, stroke)
-            } else {
-                egui::Shape::line(line, stroke)
-            });
-            if object.locked {
-                return;
-            }
             for (i, p) in object.handles().into_iter().enumerate() {
                 // A river's source or a label's start stands out.
                 let source = i == 0 && matches!(object.kind(), Kind::River | Kind::Label);
                 let fill = if source { HIGHLIGHT } else { Color32::WHITE };
-                painter.circle(to_screen(p), 4.5, fill, stroke);
+                painter.circle(to_screen(p), 4.5, fill, Stroke::new(1.5, HIGHLIGHT));
             }
         }
+        if let Some(corners) = self.editor.boxing() {
+            let area = Rect::from_points(&corners.map(to_screen));
+            let stroke = Stroke::new(1.0, HIGHLIGHT);
+            let fill = HIGHLIGHT.gamma_multiply(0.1);
+            painter.rect(area, 0.0, fill, stroke, egui::StrokeKind::Middle);
+        }
     }
+}
+
+/// Shows the outline of a selected object.
+fn paint_selected(painter: &egui::Painter, object: &Object, to_screen: impl Fn(Point) -> Pos2) {
+    let stroke = if object.locked {
+        Stroke::new(2.0, LOCKED)
+    } else {
+        Stroke::new(1.5, HIGHLIGHT)
+    };
+    if let Some(symbol) = object.symbol_box() {
+        let mut boxes = vec![Rect::from_points(&symbol.map(&to_screen))];
+        let letters = object.lettering();
+        if object.kind() == Kind::Place && !letters.is_empty() {
+            let corners: Vec<Pos2> = letters
+                .iter()
+                .flat_map(|g| g.corners().map(&to_screen))
+                .collect();
+            boxes.push(Rect::from_points(&corners));
+        }
+        for shape in boxes {
+            painter.rect_stroke(shape.expand(2.0), 3.0, stroke, egui::StrokeKind::Outside);
+        }
+        return;
+    }
+    let step = if object.kind() == Kind::Border { 1 } else { 2 };
+    let line = object
+        .line()
+        .into_iter()
+        .step_by(step)
+        .map(to_screen)
+        .collect();
+    painter.add(if object.kind().is_area() {
+        egui::Shape::closed_line(line, stroke)
+    } else {
+        egui::Shape::line(line, stroke)
+    });
 }
 
 #[cfg(test)]
@@ -257,6 +300,7 @@ mod tests {
         ctx: egui::Context,
         canvas: Canvas,
         time: f64,
+        modifiers: Modifiers,
     }
 
     impl Screen {
@@ -265,13 +309,15 @@ mod tests {
                 ctx: egui::Context::default(),
                 canvas: Canvas::new(Editor::new(document)),
                 time: 0.0,
+                modifiers: Modifiers::NONE,
             };
             screen.frame(vec![]);
             screen.frame(vec![]);
             screen
         }
 
-        fn frame(&mut self, events: Vec<Event>) {
+        fn frame(&mut self, mut events: Vec<Event>) {
+            events.insert(0, Event::ModifiersChanged(self.modifiers));
             self.time += 1.0 / 60.0;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))),
@@ -286,7 +332,7 @@ mod tests {
         }
 
         fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
-            let modifiers = Modifiers::NONE;
+            let modifiers = self.modifiers;
             self.frame(vec![
                 Event::PointerMoved(pos),
                 Event::PointerButton {
@@ -520,6 +566,80 @@ mod tests {
             screen.canvas.editor.selected().unwrap().points.len(),
             lake.points.len() + 1
         );
+    }
+
+    #[test]
+    fn shift_selects_several() {
+        let mut screen = Screen::new(Document::demo());
+        let selected = |screen: &Screen| screen.canvas.editor.selection().count();
+        screen.click(pos2(680.0, 440.0), PointerButton::Primary);
+        assert_eq!(selected(&screen), 1);
+        let forest = screen.canvas.editor.selected().unwrap().id;
+        screen.modifiers = Modifiers::SHIFT;
+        // Clicking quickly counts as several clicks.
+        screen.click(pos2(680.0, 440.0), PointerButton::Primary);
+        assert_eq!(selected(&screen), 0);
+        for _ in 0..2 {
+            screen.button(pos2(680.0, 440.0), PointerButton::Primary, true);
+            screen.button(pos2(680.0, 440.0), PointerButton::Primary, false);
+        }
+        assert_eq!(selected(&screen), 0);
+        screen.time += 1.0;
+        screen.click(pos2(60.0, 300.0), PointerButton::Primary);
+
+        // A box, even from a selected object.
+        screen.canvas.editor.select(Some(forest));
+        let before = anchors(&screen);
+        let path = [pos2(680.0, 440.0), pos2(1.0, 1.0)];
+        screen.drag(PointerButton::Primary, &path);
+        let path = [pos2(1.0, 1.0), pos2(999.0, 699.0)];
+        screen.drag(PointerButton::Primary, &path);
+        let count = selected(&screen);
+        assert!(count > 5, "{count}");
+        assert_eq!(screen.center(), [1000.0, 700.0]);
+        // Space still pans.
+        screen.space(true);
+        let path = [pos2(400.0, 350.0), pos2(450.0, 350.0)];
+        screen.drag(PointerButton::Primary, &path);
+        screen.space(false);
+        assert!(screen.center()[0] < 990.0);
+        screen.drag(PointerButton::Middle, &[path[1], path[0]]);
+        assert_eq!((selected(&screen), anchors(&screen)), (count, before));
+
+        // Without Shift, they move.
+        screen.modifiers = Modifiers::NONE;
+        let before = anchors(&screen);
+        screen.drag(PointerButton::Primary, &path);
+        let after = anchors(&screen);
+        let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert_eq!(moved, count);
+        // Other tools draw with Shift too.
+        screen.modifiers = Modifiers::SHIFT;
+        screen.canvas.editor.set_tool(Tool::Draw(Kind::Land));
+        screen.drag(PointerButton::Primary, &LOOP);
+        assert_eq!(anchors(&screen).len(), after.len() + 1);
+    }
+
+    #[test]
+    fn objects_are_pasted_at_the_mouse() {
+        let mut map = Document::default();
+        let shape = map_core::document::Shape::Compass { size: 200.0 };
+        let id = map.add(shape, &[[500.0, 500.0]], 1.0);
+        let mut screen = Screen::new(map);
+        screen.canvas.editor.select(Some(id));
+        let text = screen.canvas.editor.copied().unwrap();
+        screen.canvas.paste(&text);
+        screen.frame(vec![Event::PointerMoved(pos2(300.0, 200.0))]);
+        screen.canvas.paste(&text);
+        screen.frame(vec![Event::PointerGone]);
+        screen.canvas.duplicate(1.0);
+        let expected = [
+            [500.0, 500.0],
+            [1000.0, 700.0],
+            [600.0, 400.0],
+            [640.0, 440.0],
+        ];
+        assert_eq!(anchors(&screen), expected);
     }
 
     #[test]

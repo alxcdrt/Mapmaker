@@ -549,6 +549,23 @@ impl Object {
         }
     }
 
+    /// The area the object takes up on the map, without the name of a place or
+    /// country.
+    pub fn extent(&self) -> [Point; 2] {
+        if let Some(area) = self.border_outside().or_else(|| self.symbol_box()) {
+            return area;
+        }
+        let mut points = Vec::new();
+        if self.kind() == Kind::Label {
+            points.extend(self.lettering().iter().flat_map(|g| g.corners()));
+        }
+        if points.is_empty() {
+            points = self.line();
+        }
+        let points = points.into_iter().map(|p| [p, p]);
+        points.reduce(join).unwrap_or([self.anchor; 2])
+    }
+
     /// A box that surely contains the object's line.
     pub fn bounds(&self) -> [Point; 2] {
         let points = self.map_points();
@@ -570,6 +587,14 @@ impl Object {
             && self.roughness == other.roughness
             && self.seed == other.seed
     }
+}
+
+/// The smallest box around two others.
+pub(crate) fn join(a: [Point; 2], b: [Point; 2]) -> [Point; 2] {
+    [
+        std::array::from_fn(|k| a[0][k].min(b[0][k])),
+        std::array::from_fn(|k| a[1][k].max(b[1][k])),
+    ]
 }
 
 type Objects = Vec<Arc<Object>>;
@@ -656,6 +681,20 @@ impl Document {
         object.points = points.iter().map(|&p| object.from_map(p)).collect();
         object.roughness = object.kind().roughness() * fineness;
         self.change().push(Arc::new(object));
+        id
+    }
+
+    /// Adds an unlocked copy of an object, which may be from another map, moved
+    /// by the given distance.
+    pub fn add_copy(&mut self, object: &Object, by: Point) -> ObjectId {
+        let id = ObjectId(self.next_id);
+        self.next_id += 1;
+        self.change().push(Arc::new(Object {
+            id,
+            anchor: object.to_map(by),
+            locked: false,
+            ..object.clone()
+        }));
         id
     }
 

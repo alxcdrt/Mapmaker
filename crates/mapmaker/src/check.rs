@@ -21,11 +21,12 @@ enum Phase {
     Navigate,
     EditLand,
     EditRoad,
+    MoveAll,
     Finish,
 }
 
-/// Pans and zooms for ten seconds, drags a point of a landmass and then one of a
-/// road for ten seconds each, then saves frame times and images to a folder and closes the window.
+/// Pans and zooms for ten seconds, drags a point of a landmass, one of a
+/// road and then everything for ten seconds each, then saves frame times and images to a folder and closes the window.
 pub struct Check {
     folder: PathBuf,
     phase: Phase,
@@ -95,6 +96,22 @@ impl Check {
                     editor.drag(to, view.scale);
                 }
             }
+            Phase::MoveAll => {
+                let editor = &mut canvas.editor;
+                let object = editor.document().objects().first().cloned();
+                if let (None, Some(object)) = (self.grabbed, object) {
+                    let p = object.map_points()[0];
+                    editor.select_all();
+                    if !editor.press(p, view.scale) {
+                        eprintln!("The check could not move everything");
+                    }
+                    self.grabbed = Some(p);
+                }
+                if let Some(p) = self.grabbed {
+                    let to = [p[0] + 60.0 * (t * 4.0).sin(), p[1] + 60.0 * (t * 3.0).cos()];
+                    editor.drag(to, view.scale);
+                }
+            }
             Phase::Finish => {}
         }
         canvas.view = Some(view);
@@ -124,7 +141,8 @@ impl Check {
         match self.phase {
             Phase::Navigate if over => self.next(Phase::EditLand, "navigating", 16.7),
             Phase::EditLand if over => self.next(Phase::EditRoad, "editing land", 33.0),
-            Phase::EditRoad if over => self.next(Phase::Finish, "editing a road", 33.0),
+            Phase::EditRoad if over => self.next(Phase::MoveAll, "editing a road", 33.0),
+            Phase::MoveAll if over => self.next(Phase::Finish, "moving everything", 33.0),
             Phase::Finish => self.take_screenshot(app, ctx),
             _ => {}
         }

@@ -84,11 +84,29 @@ With the Select tool, click an object to select it. Then:
 
 To keep an object from being moved, reshaped or deleted by mistake, select it and tick **Locked** in the panel on the right. Dragging it then pans the map. Untick it to unlock it.
 
+### Several objects at once
+
+| To | Do this |
+|---|---|
+| Select one more, or one less | Shift+click it |
+| Select everything in a box | Hold Shift and drag, with the Select tool |
+| Select everything | Ctrl+A |
+| Select an island or country and everything on it | Select the land or country, then **Select Everything On It** in the panel on the right |
+| Move them | Drag one of them |
+| Delete them | Delete |
+| Lock or unlock them | **Locked** in the panel on the right |
+| Copy them | Ctrl+C, then Ctrl+V with the mouse where you want them, even in another map |
+| Duplicate them | Ctrl+D |
+
+A box, Ctrl+A and **Select Everything On It** leave out locked objects. Copying and duplicating work for a single object too, but not for the border.
+
+### Cancelling and undoing
+
 Escape abandons what you are drawing or moving, or else deselects. Undo with Ctrl+Z and redo with Ctrl+Y or Ctrl+Shift+Z.
 
 ### Moving around
 
-Turn the mouse wheel to zoom. To pan, drag with the middle mouse button, hold Space and drag, or use the Select tool and drag anywhere except on the selected object.
+Turn the mouse wheel to zoom. To pan, drag with the middle mouse button, hold Space and drag, or use the Select tool and drag anywhere except on selected objects.
 
 ### Files
 
