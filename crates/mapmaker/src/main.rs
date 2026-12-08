@@ -1,3 +1,6 @@
+// Without this, Windows opens a console along with the window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod canvas;
 mod check;
@@ -45,6 +48,12 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
+        // There may be no console to show it.
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Mapmaker")
+            .set_description(error.to_string())
+            .show();
         std::process::exit(1);
     }
 }
