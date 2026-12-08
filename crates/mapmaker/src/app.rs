@@ -558,7 +558,17 @@ fn object_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     };
     ui.heading(object.kind().name());
     ui.weak(format!("ID {}", object.id.0));
+    let mut locked = object.locked;
+    let hint = "Keep it from being moved, reshaped or deleted";
+    if ui
+        .checkbox(&mut locked, "Locked")
+        .on_hover_text(hint)
+        .changed()
+    {
+        editor.set_locked(locked);
+    }
     let reverse = match object.kind() {
+        _ if locked => None,
         Kind::River => Some("Swap source and mouth"),
         Kind::Label => Some("Write in the other direction"),
         _ => None,
@@ -696,6 +706,7 @@ impl egui_wgpu::CallbackTrait for DrawMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use map_core::document::Object;
 
     const LAND: [[f32; 2]; 3] = [[0.0, 0.0], [100.0, 0.0], [0.0, 100.0]];
 
@@ -904,6 +915,52 @@ mod tests {
             }
         }
         assert_eq!(styles, [BorderStyle::Scale, BorderStyle::Ornate]);
+    }
+
+    #[test]
+    fn objects_can_be_locked_in_the_panel() {
+        let mut document = Document::default();
+        let id = document.add(Shape::River, &LAND, 1.0);
+        document.commit();
+        let before = document.objects().to_vec();
+        let mut editor = Editor::new(document);
+        editor.select(Some(id));
+        let ctx = egui::Context::default();
+        let mut click = |editor: &mut Editor, pos| {
+            for pressed in [None, Some(true), Some(false)] {
+                panel_frame(&ctx, editor, pointer(pos, pressed));
+            }
+        };
+        // Find the checkbox by clicking down the panel, where Reverse is too.
+        let find = |found: fn(&Object) -> bool,
+                    editor: &mut Editor,
+                    click: &mut dyn FnMut(&mut Editor, egui::Pos2)| {
+            (10..130)
+                .step_by(4)
+                .map(|y| egui::pos2(20.0, y as f32))
+                .find(|&pos| {
+                    click(editor, pos);
+                    let is_found = found(editor.selected().unwrap());
+                    if !is_found && editor.document().objects() != before {
+                        editor.undo();
+                    }
+                    is_found
+                })
+        };
+        let pos = find(|o| o.locked, &mut editor, &mut click).expect("there is a checkbox");
+        click(&mut editor, pos);
+        assert!(!editor.selected().unwrap().locked);
+        click(&mut editor, pos);
+        let locked = editor.document().objects().to_vec();
+        // Reverse is not offered.
+        for y in (pos.y as i32 + 28..130).step_by(4) {
+            click(&mut editor, egui::pos2(20.0, y as f32));
+        }
+        assert_eq!(editor.document().objects(), locked);
+        for _ in 0..3 {
+            editor.undo();
+        }
+        assert_eq!(editor.document().objects(), before);
     }
 
     /// Moves the pointer, and presses or releases its button if given.

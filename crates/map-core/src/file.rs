@@ -384,4 +384,25 @@ mod tests {
             Err(LoadError::Unreadable(_))
         ));
     }
+
+    #[test]
+    fn locks_are_saved() {
+        let mut map = Document::demo();
+        assert!(!encode(&map).unwrap().contains("locked"));
+        let mut object = map.objects()[3].as_ref().clone();
+        object.locked = true;
+        map.replace(object);
+        let again = decode(&encode(&map).unwrap()).unwrap();
+        assert_eq!(again.objects(), map.objects());
+        assert!(again.objects()[3].locked);
+
+        for old in [
+            include_str!("../tests/data/version-1.mapmaker"),
+            include_str!("../tests/data/version-2.mapmaker"),
+            include_str!("../tests/data/version-3.mapmaker"),
+            include_str!("../tests/data/version-4.mapmaker"),
+        ] {
+            assert!(decode(old).unwrap().objects().iter().all(|o| !o.locked));
+        }
+    }
 }

@@ -348,6 +348,9 @@ pub struct Object {
     pub seed: u64,
     #[serde(default)]
     pub notes: String,
+    /// Whether it is kept from being moved, reshaped and deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 impl Object {
@@ -648,6 +651,7 @@ impl Document {
             roughness: 0.0,
             seed: id.0 * 1000,
             notes: String::new(),
+            locked: false,
         };
         object.points = points.iter().map(|&p| object.from_map(p)).collect();
         object.roughness = object.kind().roughness() * fineness;

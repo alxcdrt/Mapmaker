@@ -54,6 +54,8 @@ With the Select tool, click an object to select it. Then:
 | Resize the border | Click it, then drag one of its points |
 | Change a name, symbol, style, color, size or letter spacing | Use the panel on the right |
 
+To keep an object from being moved, reshaped or deleted by mistake, select it and tick **Locked** in the panel on the right. Dragging it then pans the map. Untick it to unlock it.
+
 Escape abandons what you are drawing or moving, or else deselects. Undo with Ctrl+Z and redo with Ctrl+Y or Ctrl+Shift+Z.
 
 ## Moving around

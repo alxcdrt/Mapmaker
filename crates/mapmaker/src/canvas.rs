@@ -8,6 +8,8 @@ use map_core::view::View;
 
 const FAINT: Color32 = Color32::from_rgb(150, 125, 100);
 const HIGHLIGHT: Color32 = Color32::from_rgb(190, 60, 30);
+/// The selection, if it is locked.
+const LOCKED: Color32 = Color32::from_rgb(40, 90, 190);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -196,7 +198,10 @@ impl Canvas {
                 painter.line(line, Stroke::new(1.5, FAINT));
             }
         }
-        let stroke = Stroke::new(1.5, HIGHLIGHT);
+        let stroke = match selected {
+            Some(object) if object.locked => Stroke::new(2.0, LOCKED),
+            _ => Stroke::new(1.5, HIGHLIGHT),
+        };
         if let Some(points) = self.editor.drawing() {
             let line = points.iter().map(|&p| to_screen(p)).collect();
             painter.line(line, Stroke::new(2.0, HIGHLIGHT));
@@ -228,6 +233,9 @@ impl Canvas {
             } else {
                 egui::Shape::line(line, stroke)
             });
+            if object.locked {
+                return;
+            }
             for (i, p) in object.handles().into_iter().enumerate() {
                 // A river's source or a label's start stands out.
                 let source = i == 0 && matches!(object.kind(), Kind::River | Kind::Label);
@@ -374,6 +382,12 @@ mod tests {
         let before = screen.center();
         screen.drag(PointerButton::Primary, &path);
         assert!(screen.center()[0] < before[0] - 50.0, "Select pans");
+        screen.canvas.editor.select(Some(land));
+        screen.canvas.editor.set_locked(true);
+        let before = screen.center();
+        screen.drag(PointerButton::Primary, &path);
+        assert!(screen.center()[0] < before[0] - 50.0, "locked land pans");
+        screen.canvas.editor.undo();
         assert_eq!(screen.canvas.editor.document().objects(), objects);
         assert!(!screen.canvas.editor.document().is_unsaved());
     }

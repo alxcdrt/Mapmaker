@@ -102,6 +102,11 @@ impl Editor {
         self.selection.and_then(|id| self.document.get(id))
     }
 
+    /// The selected object, unless it is locked.
+    fn unlocked(&self) -> Option<&Arc<Object>> {
+        self.selected().filter(|o| !o.locked)
+    }
+
     /// The line being drawn.
     pub fn drawing(&self) -> Option<&[Point]> {
         match &self.gesture {
@@ -139,7 +144,7 @@ impl Editor {
 
     /// Starts moving the selected object or part of it, if `p` is on it.
     fn grab(&mut self, p: Point, scale: f32) -> bool {
-        let Some(object) = self.selected() else {
+        let Some(object) = self.unlocked() else {
             return false;
         };
         self.gesture = if let Some(index) = point_at(object, p, scale) {
@@ -248,9 +253,11 @@ impl Editor {
         }
         if let Some(border) = self.document.border() {
             let mut border = border.as_ref().clone();
-            border.set_corners(a, b);
             self.selection = Some(border.id);
-            self.document.replace(border);
+            if !border.locked {
+                border.set_corners(a, b);
+                self.document.replace(border);
+            }
         } else {
             let style = BorderStyle::Ornate;
             let border = Shape::Border { style };
@@ -424,7 +431,7 @@ impl Editor {
 
     /// Adds a point to the selected object's line at `p`.
     pub fn double_click(&mut self, p: Point, scale: f32) {
-        let Some(object) = self.selected() else {
+        let Some(object) = self.unlocked() else {
             return;
         };
         if self.tool != Tool::Select
@@ -444,7 +451,7 @@ impl Editor {
 
     /// Removes the selected object's point at `p`.
     pub fn right_click(&mut self, p: Point, scale: f32) {
-        let Some(object) = self.selected() else {
+        let Some(object) = self.unlocked() else {
             return;
         };
         if self.tool != Tool::Select || object.points.len() <= object.kind().minimum_points() {
@@ -472,7 +479,8 @@ impl Editor {
         if self.is_busy() {
             return;
         }
-        if let Some(id) = self.selection.take() {
+        if let Some(id) = self.unlocked().map(|o| o.id) {
+            self.selection = None;
             self.document.commit();
             self.document.remove(id);
             self.document.commit();
@@ -481,7 +489,7 @@ impl Editor {
 
     /// Reverses the selected river or label.
     pub fn reverse_selected(&mut self) {
-        let Some(object) = self.selected() else {
+        let Some(object) = self.unlocked() else {
             return;
         };
         if !matches!(object.kind(), Kind::River | Kind::Label) || self.is_busy() {
@@ -492,6 +500,20 @@ impl Editor {
         self.document.commit();
         self.document.replace(object);
         self.document.commit();
+    }
+
+    /// Locks or unlocks the selected object.
+    pub fn set_locked(&mut self, locked: bool) {
+        if self.is_busy() {
+            return;
+        }
+        if let Some(object) = self.selected() {
+            let mut object = object.as_ref().clone();
+            object.locked = locked;
+            self.document.commit();
+            self.document.replace(object);
+            self.document.commit();
+        }
     }
 
     /// Changes the selected object's notes, as part of one step that ends
@@ -1833,5 +1855,144 @@ mod tests {
             assert_eq!(pick(&mut editor, p), Some(expected), "{p:?}");
         }
         assert_ne!(pick(&mut editor, [700.0, 700.0]), Some(hidden));
+    }
+
+    #[test]
+    fn locking_is_one_step() {
+        let mut editor = Editor::default();
+        draw(&mut editor, Kind::Land, &SQUARE);
+        editor.set_notes("Old".to_owned());
+        editor.set_locked(true);
+        let locked = editor.selected().unwrap().clone();
+        assert!(locked.locked && locked.notes == "Old");
+        editor.set_locked(false);
+        let unlocked = editor.selected().unwrap().clone();
+        assert!(!unlocked.locked && unlocked.id == locked.id);
+        editor.undo();
+        assert_eq!(editor.selected(), Some(&locked));
+        editor.undo();
+        assert_eq!(editor.selected(), Some(&unlocked));
+        editor.undo();
+        assert_eq!(editor.selected().unwrap().notes, "");
+    }
+
+    /// One object of each sort, and a position to drag it from.
+    fn lockable() -> Vec<(Editor, Point)> {
+        let mut all = Vec::new();
+        for (kind, line) in [
+            (Kind::Land, &SQUARE[..]),
+            (Kind::Country, &SQUARE[..]),
+            (
+                Kind::River,
+                &[[100.0, 100.0], [300.0, 110.0], [500.0, 300.0]],
+            ),
+            (
+                Kind::Label,
+                &[[100.0, 100.0], [300.0, 140.0], [500.0, 100.0]],
+            ),
+        ] {
+            let mut editor = Editor::default();
+            draw(&mut editor, kind, line);
+            let mut from = editor.selected().unwrap().map_points()[1];
+            if kind == Kind::Country {
+                rename(&mut editor, "Oz");
+                editor.finish_change();
+                let id = editor.selected().unwrap().id;
+                from = letter(&editor, id);
+            }
+            all.push((editor, from));
+        }
+        let mut editor = Editor::default();
+        let id = named(&mut editor, Style::Town, [300.0, 300.0], "Oz");
+        let name = letter(&editor, id);
+        all.push((editor, name));
+        for tool in [Tool::Compass, Tool::Title] {
+            let mut editor = Editor::default();
+            editor.set_tool(tool);
+            editor.press([300.0, 300.0], 1.0);
+            editor.release(1.0);
+            editor.set_tool(Tool::Select);
+            all.push((editor, [300.0, 300.0]));
+        }
+        all.push((framed(Document::default()), [100.0, 100.0]));
+        all
+    }
+
+    #[test]
+    fn locked_objects_do_not_change() {
+        for (mut editor, from) in lockable() {
+            editor.set_locked(true);
+            let locked = editor.selected().unwrap().clone();
+            let kind = locked.kind();
+            // Anywhere on it: its name or a point, its middle and its line.
+            let mut on_it = locked.map_points();
+            on_it.extend(locked.line().into_iter().step_by(40));
+            on_it.extend([from, [300.0, 300.0], [300.0, 440.0]]);
+            for p in on_it {
+                assert!(!editor.press(p, 1.0), "{kind:?} pans from {p:?}");
+                editor.drag([p[0] + 50.0, p[1] + 50.0], 1.0);
+                editor.release(1.0);
+                editor.double_click(p, 1.0);
+                editor.right_click(p, 1.0);
+            }
+            editor.reverse_selected();
+            editor.delete_selected();
+            if kind == Kind::Border {
+                editor.select(None);
+                editor.set_tool(Tool::Draw(Kind::Border));
+                drag_by(&mut editor, [0.0, 0.0], [500.0, 400.0]);
+                editor.set_tool(Tool::Select);
+            }
+            assert_eq!(editor.selected(), Some(&locked), "{kind:?}");
+            assert_eq!(editor.document().objects().len(), 1);
+
+            // All of it works again once unlocked.
+            editor.set_locked(false);
+            let before = editor.selected().unwrap().clone();
+            drag_by(&mut editor, from, [30.0, 20.0]);
+            assert_ne!(editor.selected(), Some(&before), "{kind:?}");
+            editor.delete_selected();
+            assert!(kinds(&editor).is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn locked_objects_can_be_selected_and_described() {
+        let mut editor = Editor::new(mainland());
+        editor.select(Some(editor.document().objects()[0].id));
+        editor.set_locked(true);
+        let land = editor.selected().unwrap().id;
+        assert_eq!(pick(&mut editor, [500.0, 500.0]), Some(land));
+        // Drawing on top of it still works.
+        let country = draw(&mut editor, Kind::Country, &SQUARE);
+        editor.set_locked(true);
+        assert_eq!(pick(&mut editor, [300.0, 300.0]), Some(country));
+
+        rename(&mut editor, "Oz");
+        editor.set_notes("Emerald".to_owned());
+        editor.finish_change();
+        editor.set_color(CountryColor::Gray);
+        let object = editor.selected().unwrap();
+        assert!(object.locked && object.notes == "Emerald");
+        assert!(
+            matches!(&object.shape, Shape::Country { name, color: CountryColor::Gray, .. } if name == "Oz")
+        );
+        for (mut editor, _) in lockable() {
+            editor.set_locked(true);
+            let mut shape = editor.selected().unwrap().shape.clone();
+            match &mut shape {
+                Shape::Label { size, .. }
+                | Shape::Country { size, .. }
+                | Shape::Title { size, .. }
+                | Shape::Compass { size } => *size += 5.0,
+                Shape::Place { style, .. } => *style = Style::Castle,
+                Shape::Border { style } => *style = BorderStyle::Lines,
+                _ => continue,
+            }
+            editor.set_shape(shape.clone());
+            editor.finish_change();
+            let object = editor.selected().unwrap();
+            assert!(object.locked && object.shape == shape);
+        }
     }
 }

@@ -55,10 +55,10 @@ The system SHALL draw labels along a curved path with evenly spaced letters that
 - **THEN** its letter edges stay smooth, without visible pixels or facets
 
 ### Requirement: Pan and zoom
-The system SHALL let the user pan by dragging and zoom with the mouse wheel, keeping the map point under the cursor fixed while zooming. With the Select tool, dragging pans unless it starts on the selected object. With any tool, dragging pans with the middle mouse button or while Space is held.
+The system SHALL let the user pan by dragging and zoom with the mouse wheel, keeping the map point under the cursor fixed while zooming. With the Select tool, dragging pans unless it starts on the selected object and that object is not locked. With any tool, dragging pans with the middle mouse button or while Space is held.
 
 #### Scenario: Panning
-- **WHEN** the user drags with the Select tool, starting anywhere except on the selected object
+- **WHEN** the user drags with the Select tool, starting anywhere except on a selected object that is not locked
 - **THEN** the map moves with the cursor
 
 #### Scenario: Panning with any tool
