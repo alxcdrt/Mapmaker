@@ -1,6 +1,6 @@
 //! Saving maps to files.
 
-use crate::document::{Document, Object, Shape};
+use crate::document::{Document, Kind, Object, Shape};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -8,7 +8,8 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub const EXTENSION: &str = "mapmaker";
-const VERSION: u32 = 1;
+/// 1: land, lakes, rivers, forests and labels. 2: places.
+const VERSION: u32 = 2;
 /// Map positions beyond this are surely a mistake.
 const FARTHEST: f32 = 1e6;
 
@@ -73,13 +74,18 @@ fn decode(text: &str) -> Result<Document, LoadError> {
         if object.points.len() < object.kind().minimum_points() {
             return damaged("an object has too few points");
         }
+        if object.kind() == Kind::Place && object.points.len() != 1 {
+            return damaged("a place has too many points");
+        }
         let sensible = |v: &f32| v.is_finite() && v.abs() <= FARTHEST;
         let mut numbers = object.points.iter().flatten().chain(&object.anchor);
-        let label = match object.shape {
+        let lettering = match object.shape {
             Shape::Label { size, tracking, .. } => [size, tracking],
+            Shape::Place { name_offset, .. } => name_offset,
             _ => [0.0; 2],
         };
-        if !numbers.all(sensible) || !sensible(&object.roughness) || !label.iter().all(sensible) {
+        if !numbers.all(sensible) || !sensible(&object.roughness) || !lettering.iter().all(sensible)
+        {
             return damaged("a number is out of range");
         }
     }
@@ -191,7 +197,7 @@ mod tests {
     fn bad_files_are_refused() {
         assert!(matches!(decode("hello"), Err(LoadError::NotAMap)));
         assert!(matches!(decode("{}"), Err(LoadError::NotAMap)));
-        let newer = r#"{"version": 2, "something": "new"}"#;
+        let newer = r#"{"version": 3, "something": "new"}"#;
         assert!(matches!(decode(newer), Err(LoadError::Newer)));
 
         let good = encode(&Document::demo()).unwrap();
@@ -203,7 +209,7 @@ mod tests {
         };
         let is_damaged = |result| matches!(result, Err(LoadError::Damaged(_)));
         assert!(is_damaged(replaced("\"id\": 2", "\"id\": 1")));
-        assert!(is_damaged(replaced("\"next_id\": 10", "\"next_id\": 9")));
+        assert!(is_damaged(replaced("\"next_id\": 17", "\"next_id\": 16")));
         assert!(is_damaged(replaced(
             "\"kind\": \"lake\"",
             "\"kind\": \"volcano\""
@@ -211,9 +217,38 @@ mod tests {
         assert!(is_damaged(replaced("420.0", "4e30")));
         assert!(is_damaged(replaced("420.0", "null")));
 
+        assert!(is_damaged(replaced(
+            "\"style\": \"temple\"",
+            "\"style\": \"pub\""
+        )));
+
+        // A place with two points.
+        let mut place = Document::demo().objects().last().unwrap().as_ref().clone();
+        place.points.push([5.0, 5.0]);
+        let place = Document::from_parts(vec![place], 100);
+        assert!(is_damaged(decode(&encode(&place).unwrap())));
+
         let mut few = Document::default();
         few.add(Shape::Land, &[[0.0, 0.0], [1.0, 1.0]], 1.0);
         assert!(is_damaged(decode(&encode(&few).unwrap())));
+    }
+
+    #[test]
+    fn maps_from_version_1_open() {
+        let text = include_str!("../tests/data/version-1.mapmaker");
+        assert!(text.contains("\"version\": 1"));
+        let map = decode(text).unwrap();
+        let ids: Vec<u64> = map.objects().iter().map(|o| o.id.0).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(map.next_id(), 10);
+        assert_eq!(map.objects()[0].notes, "Île d'Eldermere\nFounded in 1021");
+        // The same as today's demo map, apart from the notes.
+        let demo = Document::demo();
+        for (old, new) in map.objects().iter().zip(demo.objects()) {
+            assert!(old.looks_like(new), "{:?}", old.id);
+        }
+        let again = decode(&encode(&map).unwrap()).unwrap();
+        assert_eq!(again.objects(), map.objects());
     }
 
     #[test]

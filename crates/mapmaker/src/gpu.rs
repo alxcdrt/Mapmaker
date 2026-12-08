@@ -105,7 +105,7 @@ impl GpuMeshes {
             })
             .collect();
 
-        let mut draws: Vec<(Layer, Draw)> = Vec::new();
+        let mut draws: Vec<(Layer, f32, Draw)> = Vec::new();
         for (part, mesh) in &self.parts {
             for (layer, indices) in &part.layers {
                 let draw = Draw {
@@ -114,12 +114,17 @@ impl GpuMeshes {
                     instances: self.once.clone(),
                     instance_count: 1,
                 };
-                draws.push((*layer, draw));
+                // Lower places are in front.
+                let height = match layer {
+                    Layer::Places => part.height(),
+                    _ => 0.0,
+                };
+                draws.push((*layer, height, draw));
             }
         }
-        draws.sort_by_key(|(layer, _)| *layer);
-        let behind = draws.partition_point(|(layer, _)| *layer <= BEHIND_TREES);
-        let mut draws: Vec<Draw> = draws.into_iter().map(|(_, draw)| draw).collect();
+        draws.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let behind = draws.partition_point(|(layer, ..)| *layer <= BEHIND_TREES);
+        let mut draws: Vec<Draw> = draws.into_iter().map(|(.., draw)| draw).collect();
 
         // All forests together, so that lower trees are in front.
         let mut trees: Vec<Instance> = map.parts.iter().flat_map(|p| &p.trees).copied().collect();

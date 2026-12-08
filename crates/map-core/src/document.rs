@@ -2,6 +2,7 @@
 
 use crate::Point;
 use crate::geometry::{smooth, wobble};
+use crate::label::{self, PlacedGlyph};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ pub enum Kind {
     River,
     Forest,
     Label,
+    Place,
 }
 
 impl Kind {
@@ -34,6 +36,7 @@ impl Kind {
             Kind::River => "River",
             Kind::Forest => "Forest",
             Kind::Label => "Label",
+            Kind::Place => "Place",
         }
     }
 
@@ -43,7 +46,11 @@ impl Kind {
     }
 
     pub fn minimum_points(self) -> usize {
-        if self.is_area() { 3 } else { 2 }
+        match self {
+            Kind::Land | Kind::Lake | Kind::Forest => 3,
+            Kind::River | Kind::Label => 2,
+            Kind::Place => 1,
+        }
     }
 
     /// How irregular lines of this kind are unless drawn zoomed in.
@@ -52,7 +59,7 @@ impl Kind {
             Kind::Land => 1.0,
             Kind::Lake => 0.6,
             Kind::River => 0.45,
-            Kind::Forest | Kind::Label => 0.0,
+            Kind::Forest | Kind::Label | Kind::Place => 0.0,
         }
     }
 }
@@ -70,6 +77,98 @@ pub enum Shape {
         size: f32,
         tracking: f32,
     },
+    /// A single point.
+    Place {
+        style: Style,
+        name: String,
+        /// From the anchor to the left end of the name's baseline.
+        name_offset: Point,
+    },
+}
+
+/// What a place looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    City,
+    Town,
+    Castle,
+    Ruins,
+    Temple,
+    Tower,
+    Marker,
+}
+
+impl Style {
+    pub const ALL: [Style; 7] = [
+        Style::City,
+        Style::Town,
+        Style::Castle,
+        Style::Ruins,
+        Style::Temple,
+        Style::Tower,
+        Style::Marker,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Style::City => "City",
+            Style::Town => "Town",
+            Style::Castle => "Castle",
+            Style::Ruins => "Ruins",
+            Style::Temple => "Temple",
+            Style::Tower => "Tower",
+            Style::Marker => "Marker",
+        }
+    }
+
+    /// A box around the symbol, relative to the place's position.
+    pub fn symbol_box(self) -> [Point; 2] {
+        let (half, size) = (self.half_width(), self.symbol_size());
+        match self {
+            Style::Marker => [[-half, -half], [half, half]],
+            _ => [[-half, -1.05 * size], [half, 0.05 * size]],
+        }
+    }
+
+    /// Height of the symbol, in map units.
+    pub fn symbol_size(self) -> f32 {
+        match self {
+            Style::City => 66.0,
+            Style::Castle | Style::Tower => 54.0,
+            Style::Town | Style::Ruins | Style::Temple => 44.0,
+            Style::Marker => 20.0,
+        }
+    }
+
+    /// Size of the name's font, in map units.
+    pub fn text_size(self) -> f32 {
+        match self {
+            Style::City => 40.0,
+            Style::Town => 31.0,
+            _ => 28.0,
+        }
+    }
+
+    /// Half the symbol's width, in map units.
+    fn half_width(self) -> f32 {
+        let part = match self {
+            Style::City => 0.85,
+            Style::Tower => 0.35,
+            Style::Marker => 0.55,
+            _ => 0.75,
+        };
+        part * self.symbol_size()
+    }
+
+    /// Where a name goes unless it is moved: to the right of the symbol.
+    pub fn default_name_offset(self) -> Point {
+        let middle = match self {
+            Style::Marker => 0.0,
+            _ => -0.3 * self.symbol_size(),
+        };
+        [self.half_width() + 7.0, middle + 0.2 * self.text_size()]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,6 +196,7 @@ impl Object {
             Shape::River => Kind::River,
             Shape::Forest => Kind::Forest,
             Shape::Label { .. } => Kind::Label,
+            Shape::Place { .. } => Kind::Place,
         }
     }
 
@@ -115,12 +215,45 @@ impl Object {
 
     /// The object's line or outline as drawn, in map positions.
     pub fn line(&self) -> Vec<Point> {
+        if self.points.len() < 2 {
+            return self.map_points();
+        }
         let closed = self.kind().is_area();
         let smooth = smooth(&self.points, closed, STEP);
         wobble(&smooth, closed, self.roughness, [0.0; 2], self.seed)
             .into_iter()
             .map(|p| self.to_map(p))
             .collect()
+    }
+
+    /// Whether this is a label with nothing to show.
+    pub fn is_blank_label(&self) -> bool {
+        matches!(&self.shape, Shape::Label { text, .. } if text.trim().is_empty())
+    }
+
+    /// A box around a place's symbol, in map positions.
+    pub fn symbol_box(&self) -> Option<[Point; 2]> {
+        match self.shape {
+            Shape::Place { style, .. } => Some(style.symbol_box().map(|p| self.to_map(p))),
+            _ => None,
+        }
+    }
+
+    /// The letters of a label or of a place's name.
+    pub fn lettering(&self) -> Vec<PlacedGlyph> {
+        match &self.shape {
+            Shape::Label {
+                text,
+                size,
+                tracking,
+            } => label::layout(text, &self.map_points(), *size, *tracking),
+            Shape::Place {
+                style,
+                name,
+                name_offset,
+            } => label::layout_straight(name, self.to_map(*name_offset), style.text_size()),
+            _ => Vec::new(),
+        }
     }
 
     /// A box that surely contains the object's line.
@@ -431,6 +564,25 @@ impl Document {
                 1.0,
             );
         }
+        let places = [
+            (Style::City, "Merrowgate", [690.0, 1050.0]),
+            (Style::Town, "Ashford", [1290.0, 470.0]),
+            (Style::Castle, "Ravenhold", [590.0, 420.0]),
+            (Style::Temple, "Sunspire", [900.0, 350.0]),
+            (Style::Ruins, "Old Keth", [1320.0, 810.0]),
+            (Style::Tower, "Lorn Watch", [1330.0, 320.0]),
+            (Style::Marker, "Drake's Rest", [1750.0, 700.0]),
+        ];
+        for (style, name, position) in places {
+            let name = name.to_owned();
+            let name_offset = style.default_name_offset();
+            let place = Shape::Place {
+                style,
+                name,
+                name_offset,
+            };
+            map.add(place, &[position], 1.0);
+        }
         map.mark_saved();
         map.undo.clear();
         map
@@ -450,11 +602,30 @@ impl Document {
                 (i % columns) as f32 * cell + cell / 2.0,
                 (i / columns) as f32 * cell + cell / 2.0,
             ];
-            let (shape, radius) = match i % 4 {
+            let text = format!("Number {i}");
+            let (shape, radius) = match i % 6 {
                 0 => (Shape::Land, cell * 0.45),
                 1 => (Shape::Lake, cell * 0.3),
                 2 => (Shape::River, cell * 0.45),
-                _ => (Shape::Forest, cell * 0.7),
+                3 => (Shape::Forest, cell * 0.9),
+                4 => (
+                    Shape::Label {
+                        text,
+                        size: 40.0,
+                        tracking: 4.0,
+                    },
+                    cell * 0.45,
+                ),
+                _ => {
+                    let style = Style::ALL[i / 6 % Style::ALL.len()];
+                    let place = Shape::Place {
+                        style,
+                        name: text,
+                        name_offset: style.default_name_offset(),
+                    };
+                    map.add(place, &[center], 1.0);
+                    continue;
+                }
             };
             let points: Vec<Point> = (0..8)
                 .map(|k| {
@@ -491,6 +662,7 @@ mod tests {
             Kind::River,
             Kind::Forest,
             Kind::Label,
+            Kind::Place,
         ] {
             assert!(map.objects().iter().any(|o| o.kind() == kind), "{kind:?}");
         }
@@ -511,6 +683,27 @@ mod tests {
             })
             .sum();
         assert!(trees >= 2000, "{trees}");
+    }
+
+    #[test]
+    fn places_are_single_points() {
+        let mut map = Document::default();
+        for style in Style::ALL {
+            let place = Shape::Place {
+                style,
+                name: "Ashford".to_owned(),
+                name_offset: style.default_name_offset(),
+            };
+            let id = map.add(place, &[[300.0, 200.0]], 1.0);
+            let object = map.get(id).unwrap();
+            assert_eq!(object.line(), [[300.0, 200.0]]);
+            let [min, max] = object.bounds();
+            assert!(min[0] < 300.0 && max[1] > 200.0);
+            // The name starts clear of the symbol.
+            let letters = object.lettering();
+            assert_eq!(letters.len(), 7);
+            assert!(letters[0].origin[0] > 300.0 + style.half_width());
+        }
     }
 
     #[test]

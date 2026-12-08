@@ -155,20 +155,25 @@ mod tests {
     use crate::gpu::GpuMeshes;
     use crate::mesh::MapMesh;
     use map_core::Point;
-    use map_core::document::{Document, MAP_SIZE, Shape};
+    use map_core::document::{Document, MAP_SIZE, Shape, Style};
+    use std::sync::LazyLock;
 
-    fn draw(map: &Document, pixels: [u32; 2], scale: u32) -> Image {
+    /// Shared, because some drivers hang when several are opened at once.
+    static GPU: LazyLock<(wgpu::Device, wgpu::Queue)> = LazyLock::new(|| {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("a GPU is available");
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
-            .expect("the GPU can be used");
-        let face = crate::font::face(map_core::label::FONT).expect("the font is valid");
+        pollster::block_on(adapter.request_device(&Default::default()))
+            .expect("the GPU can be used")
+    });
+
+    fn draw(map: &Document, pixels: [u32; 2], scale: u32) -> Image {
+        let (device, queue) = &*GPU;
         let mut mesh = MapMesh::default();
-        mesh.update(map.objects(), &face);
-        let gpu_map = GpuMeshes::new(&device).update(&device, &mesh);
+        mesh.update(map.objects());
+        let gpu_map = GpuMeshes::new(device).update(device, &mesh);
         let view = View::fit(MAP_SIZE, pixels.map(|p| p as f32));
-        render(&device, &queue, &gpu_map, view, pixels, scale).expect("the map can be drawn")
+        render(device, queue, &gpu_map, view, pixels, scale).expect("the map can be drawn")
     }
 
     fn export(pixels: [u32; 2], scale: u32) -> Image {
@@ -229,6 +234,110 @@ mod tests {
         assert!(reds(&map, [760.0, 500.0], [840.0, 500.0]).0 < 100);
         assert!(reds(&map, [900.0, 1000.0], [1000.0, 1000.0]).0 < 100);
         assert!(reds(&map, [900.0, 1365.0], [1000.0, 1365.0]).0 > 160);
+    }
+
+    const PAPER: [u32; 2] = [2000, 1400];
+
+    fn place(map: &mut Document, style: Style, at: Point) {
+        let place = Shape::Place {
+            style,
+            name: String::new(),
+            name_offset: [0.0; 2],
+        };
+        map.add(place, &[at], 1.0);
+    }
+
+    fn red(image: &Image, x: usize, y: usize) -> u8 {
+        image.rgb[(y * image.size[0] as usize + x) * 3]
+    }
+
+    /// The colors where a symbol at (1000, 700) is, down its middle.
+    fn symbol_column(map: &Document) -> Vec<u8> {
+        let image = draw(map, PAPER, 1);
+        (660..698)
+            .flat_map(|y| (990..1010).map(move |x| (x, y)))
+            .map(|(x, y)| red(&image, x, y))
+            .collect()
+    }
+
+    #[test]
+    fn places_are_in_front_of_trees() {
+        let mut alone = Document::default();
+        alone.add(Shape::Land, &circle([1000.0, 700.0], 500.0), 0.0);
+        place(&mut alone, Style::Castle, [1000.0, 700.0]);
+        let mut in_forest = Document::default();
+        place(&mut in_forest, Style::Castle, [1000.0, 700.0]);
+        in_forest.add(Shape::Land, &circle([1000.0, 700.0], 500.0), 0.0);
+        in_forest.add(Shape::Forest, &circle([1000.0, 700.0], 200.0), 0.0);
+        assert!(symbol_column(&alone) == symbol_column(&in_forest));
+    }
+
+    #[test]
+    fn lower_places_are_in_front() {
+        let map = |places: &[Point]| {
+            let mut map = Document::default();
+            map.add(Shape::Land, &circle([1000.0, 700.0], 500.0), 0.0);
+            places
+                .iter()
+                .for_each(|&at| place(&mut map, Style::Castle, at));
+            symbol_column(&map)
+        };
+        let (lower, higher) = ([1000.0, 700.0], [1006.0, 680.0]);
+        let alone = map(&[lower]);
+        assert!(map(&[higher]) != alone);
+        assert!(map(&[higher, lower]) == alone);
+        assert!(map(&[lower, higher]) == alone);
+    }
+
+    #[test]
+    fn blank_labels_are_not_exported() {
+        let mut map = Document::default();
+        map.add(Shape::Land, &circle([1000.0, 700.0], 500.0), 0.0);
+        let without = draw(&map, PAPER, 1);
+        for text in ["", "  "] {
+            let label = Shape::Label {
+                text: text.to_owned(),
+                size: 60.0,
+                tracking: 2.0,
+            };
+            map.add(label, &[[700.0, 700.0], [1300.0, 700.0]], 1.0);
+        }
+        assert!(draw(&map, PAPER, 1).rgb == without.rgb);
+    }
+
+    #[test]
+    fn lettering_stands_out() {
+        let map = |forest: bool| {
+            let mut map = Document::default();
+            map.add(Shape::Land, &circle([1000.0, 700.0], 500.0), 0.0);
+            if forest {
+                map.add(Shape::Forest, &circle([1000.0, 700.0], 400.0), 0.0);
+            }
+            let label = Shape::Label {
+                text: "millimeter".to_owned(),
+                size: 100.0,
+                // Letters overlap each other's edges.
+                tracking: -3.0,
+            };
+            map.add(label, &[[700.0, 700.0], [1300.0, 700.0]], 1.0);
+            draw(&map, PAPER, 1)
+        };
+        let (plain, crowded) = (map(false), map(true));
+        let (mut ink, mut edge) = (0, 0);
+        for y in 600..750 {
+            for x in 700..1300 {
+                if red(&plain, x, y) < 70 {
+                    ink += 1;
+                    assert!(red(&crowded, x, y) < 90, "ink is covered at {x}, {y}");
+                } else if [x - 3, x + 3].iter().any(|&x| red(&plain, x, y) < 70)
+                    && red(&plain, x, y) > 200
+                {
+                    edge += 1;
+                    assert!(red(&crowded, x, y) > 195, "no edge at {x}, {y}");
+                }
+            }
+        }
+        assert!(ink > 1000 && edge > 500, "{ink} {edge}");
     }
 
     #[test]

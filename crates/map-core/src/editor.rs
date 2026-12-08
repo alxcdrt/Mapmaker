@@ -3,12 +3,14 @@
 //! `scale` is always the number of screen pixels per map unit.
 
 use crate::Point;
-use crate::document::{Document, Kind, Object, ObjectId, Shape};
+use crate::document::{Document, Kind, Object, ObjectId, Shape, Style};
 use crate::geometry::{contains, distance, distance_to_line, nearest_segment, simplify};
 use std::sync::Arc;
 
 /// How close to a line counts as on it, in screen pixels.
 const LINE_REACH: f32 = 6.0;
+/// How close to letters and symbols counts as on them, in screen pixels.
+const TEXT_REACH: f32 = 3.0;
 /// How close to a point counts as on it, in screen pixels.
 const POINT_REACH: f32 = 8.0;
 /// Drawings smaller than this many screen pixels are ignored.
@@ -16,18 +18,28 @@ const SMALLEST_DRAWING: f32 = 8.0;
 /// How far a drawing may be from the drawn line, in screen pixels.
 const DRAWING_TOLERANCE: f32 = 3.0;
 
+/// Allowed sizes of labels, in map units.
+pub const LABEL_SIZES: std::ops::RangeInclusive<f32> = 16.0..=160.0;
+/// Size of new labels, in screen pixels.
+const NEW_LABEL_SIZE: f32 = 36.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
     Draw(Kind),
+    Place(Style),
 }
 
 enum Gesture {
     None,
     Drawing(Vec<Point>),
+    /// Adding a place here.
+    Placing(Point),
     MovingPoint(usize),
     /// From a place on the object, given relative to its anchor.
     MovingObject(Point),
+    /// From a place on the name, given relative to its start.
+    MovingName(Point),
 }
 
 pub struct Editor {
@@ -35,6 +47,8 @@ pub struct Editor {
     tool: Tool,
     selection: Option<ObjectId>,
     gesture: Gesture,
+    /// Whether a new object is waiting to be named.
+    naming: bool,
 }
 
 impl Default for Editor {
@@ -50,7 +64,18 @@ impl Editor {
             tool: Tool::Select,
             selection: None,
             gesture: Gesture::None,
+            naming: false,
         }
+    }
+
+    /// Whether the selected object was just added and should be named.
+    pub fn is_naming(&self) -> bool {
+        self.naming
+    }
+
+    /// Returns `is_naming` once.
+    pub fn take_naming(&mut self) -> bool {
+        std::mem::take(&mut self.naming)
     }
 
     pub fn document(&self) -> &Document {
@@ -92,16 +117,31 @@ impl Editor {
     /// Starts a drag. Returns false if it should pan the map instead.
     pub fn press(&mut self, p: Point, scale: f32) -> bool {
         self.document.commit();
-        if let Tool::Draw(_) = self.tool {
-            self.gesture = Gesture::Drawing(vec![p]);
-            return true;
+        match self.tool {
+            Tool::Draw(_) => self.gesture = Gesture::Drawing(vec![p]),
+            Tool::Place(_) => self.gesture = Gesture::Placing(p),
+            Tool::Select => return self.grab(p, scale),
         }
+        true
+    }
+
+    /// Starts moving the selected object or part of it, if `p` is on it.
+    fn grab(&mut self, p: Point, scale: f32) -> bool {
         let Some(object) = self.selected() else {
             return false;
         };
         self.gesture = if let Some(index) = point_at(object, p, scale) {
             Gesture::MovingPoint(index)
-        } else if is_on(object, p, scale) {
+        } else if let Shape::Place { name_offset, .. } = &object.shape
+            && (is_on_letters(object, p, 0.0)
+                || (!is_on(object, p, scale) && is_on_text(object, p, scale)))
+        {
+            let p = object.from_map(p);
+            Gesture::MovingName([p[0] - name_offset[0], p[1] - name_offset[1]])
+        } else if is_on(object, p, scale)
+            || is_on_text(object, p, scale)
+            || is_on_line(object, p, scale)
+        {
             Gesture::MovingObject(object.from_map(p))
         } else {
             return false;
@@ -122,6 +162,16 @@ impl Editor {
                 }
                 return;
             }
+            (Gesture::Placing(position), _) => {
+                *position = p;
+                return;
+            }
+            (Gesture::MovingName(grabbed), Some(object)) => {
+                let p = object.from_map(p);
+                if let Shape::Place { name_offset, .. } = &mut object.shape {
+                    *name_offset = [p[0] - grabbed[0], p[1] - grabbed[1]];
+                }
+            }
             (Gesture::MovingPoint(index), Some(object)) => {
                 object.points[*index] = object.from_map(p)
             }
@@ -137,10 +187,25 @@ impl Editor {
 
     /// Ends a drag.
     pub fn release(&mut self, scale: f32) {
-        if let Gesture::Drawing(points) = std::mem::replace(&mut self.gesture, Gesture::None) {
-            self.finish_drawing(&points, scale);
+        match std::mem::replace(&mut self.gesture, Gesture::None) {
+            Gesture::Drawing(points) => self.finish_drawing(&points, scale),
+            Gesture::Placing(p) => self.add_place(p),
+            _ => {}
         }
         self.document.commit();
+    }
+
+    fn add_place(&mut self, p: Point) {
+        let Tool::Place(style) = self.tool else {
+            return;
+        };
+        let place = Shape::Place {
+            style,
+            name: String::new(),
+            name_offset: style.default_name_offset(),
+        };
+        self.selection = Some(self.document.add(place, &[p], 1.0));
+        self.naming = true;
     }
 
     fn finish_drawing(&mut self, drawn: &[Point], scale: f32) {
@@ -154,7 +219,7 @@ impl Editor {
         if extent(0).max(extent(1)) < SMALLEST_DRAWING {
             return;
         }
-        let points = simplify(drawn, kind.is_area(), DRAWING_TOLERANCE / scale);
+        let mut points = simplify(drawn, kind.is_area(), DRAWING_TOLERANCE / scale);
         if points.len() < kind.minimum_points() {
             return;
         }
@@ -163,7 +228,20 @@ impl Editor {
             Kind::Lake => Shape::Lake,
             Kind::River => Shape::River,
             Kind::Forest => Shape::Forest,
-            Kind::Label => return,
+            Kind::Label => {
+                // Text reads from left to right.
+                if points[points.len() - 1][0] < points[0][0] {
+                    points.reverse();
+                }
+                let size = (NEW_LABEL_SIZE / scale).clamp(*LABEL_SIZES.start(), *LABEL_SIZES.end());
+                self.naming = true;
+                Shape::Label {
+                    text: "New label".to_owned(),
+                    size,
+                    tracking: size * 0.08,
+                }
+            }
+            Kind::Place => return,
         };
         // Details drawn zoomed in keep a correspondingly fine line.
         let fineness = (0.8 / scale).clamp(0.1, 1.0);
@@ -180,6 +258,19 @@ impl Editor {
             .selected()
             .is_some_and(|o| is_on_line(o, p, scale) || point_at(o, p, scale).is_some())
         {
+            return;
+        }
+        let text = self.document.objects().iter().rev();
+        let text = text.filter(|o| is_on_text(o, p, scale)).map(|o| o.id);
+        let symbols = self.document.objects().iter().rev();
+        let symbols = symbols.filter(|o| o.kind() == Kind::Place && is_on(o, p, scale));
+        // The lowest is in front, and the last of several at the same height.
+        let symbol = symbols
+            .rev()
+            .max_by(|a, b| a.anchor[1].total_cmp(&b.anchor[1]));
+        let in_front = { text }.next().or(symbol.map(|o| o.id));
+        if in_front.is_some() {
+            self.select(in_front);
             return;
         }
         let front_to_back = [Kind::Forest, Kind::River, Kind::Lake, Kind::Land];
@@ -248,12 +339,12 @@ impl Editor {
         }
     }
 
-    /// Swaps the source and mouth of the selected river.
+    /// Reverses the selected river or label.
     pub fn reverse_selected(&mut self) {
         let Some(object) = self.selected() else {
             return;
         };
-        if object.kind() != Kind::River || self.is_busy() {
+        if !matches!(object.kind(), Kind::River | Kind::Label) || self.is_busy() {
             return;
         }
         let mut object = object.as_ref().clone();
@@ -264,7 +355,7 @@ impl Editor {
     }
 
     /// Changes the selected object's notes, as part of one step that ends
-    /// with `finish_notes` or any other change.
+    /// with `finish_change` or any other change.
     pub fn set_notes(&mut self, notes: String) {
         if let Some(object) = self.selected() {
             let mut object = object.as_ref().clone();
@@ -273,7 +364,38 @@ impl Editor {
         }
     }
 
-    pub fn finish_notes(&mut self) {
+    /// Changes the selected object's shape, in the same way.
+    pub fn set_shape(&mut self, shape: Shape) {
+        if let Some(object) = self.selected() {
+            let mut object = object.as_ref().clone();
+            object.shape = shape;
+            self.document.replace(object);
+        }
+    }
+
+    /// Changes what the selected place is. A name that has not been moved goes
+    /// beside the new symbol.
+    pub fn set_style(&mut self, new: Style) {
+        let Some(object) = self.selected() else {
+            return;
+        };
+        let mut shape = object.shape.clone();
+        let Shape::Place {
+            style, name_offset, ..
+        } = &mut shape
+        else {
+            return;
+        };
+        if *name_offset == style.default_name_offset() {
+            *name_offset = new.default_name_offset();
+        }
+        *style = new;
+        self.finish_change();
+        self.set_shape(shape);
+        self.finish_change();
+    }
+
+    pub fn finish_change(&mut self) {
         if !self.is_busy() {
             self.document.commit();
         }
@@ -306,10 +428,29 @@ impl Editor {
 }
 
 fn point_at(object: &Object, p: Point, scale: f32) -> Option<usize> {
+    if object.kind() == Kind::Place {
+        return None;
+    }
     let near = |q: &Point| distance(object.to_map(*q), p) * scale;
     (0..object.points.len())
         .filter(|&i| near(&object.points[i]) <= POINT_REACH)
         .min_by(|&a, &b| near(&object.points[a]).total_cmp(&near(&object.points[b])))
+}
+
+fn is_on_letters(object: &Object, p: Point, reach: f32) -> bool {
+    object.lettering().iter().any(|g| g.contains(p, reach))
+}
+
+/// Whether `p` is on a label or a place's name.
+fn is_on_text(object: &Object, p: Point, scale: f32) -> bool {
+    if object.is_blank_label() {
+        return is_on_line(object, p, scale);
+    }
+    let gap = match object.shape {
+        Shape::Label { tracking, .. } => tracking.max(0.0) / 2.0,
+        _ => 0.0,
+    };
+    is_on_letters(object, p, gap + TEXT_REACH / scale)
 }
 
 fn may_be_near(object: &Object, p: Point, reach: f32) -> bool {
@@ -319,12 +460,18 @@ fn may_be_near(object: &Object, p: Point, reach: f32) -> bool {
 
 fn is_on_line(object: &Object, p: Point, scale: f32) -> bool {
     let reach = LINE_REACH / scale;
-    may_be_near(object, p, reach)
+    object.kind() != Kind::Place
+        && may_be_near(object, p, reach)
         && distance_to_line(&object.line(), object.kind().is_area(), p) <= reach
 }
 
+/// Whether `p` is on an area, a line or a place's symbol.
 fn is_on(object: &Object, p: Point, scale: f32) -> bool {
     let reach = LINE_REACH / scale;
+    if let Some([min, max]) = object.symbol_box() {
+        let reach = TEXT_REACH / scale;
+        return (0..2).all(|k| p[k] >= min[k] - reach && p[k] <= max[k] + reach);
+    }
     if !may_be_near(object, p, reach) {
         return false;
     }
@@ -583,6 +730,317 @@ mod tests {
         points.reverse();
         editor.reverse_selected();
         assert_eq!(editor.selected().unwrap().map_points(), points);
+    }
+
+    #[test]
+    fn places_cannot_be_reshaped() {
+        let mut document = Document::default();
+        let place = Shape::Place {
+            style: Style::Town,
+            name: String::new(),
+            name_offset: [10.0, 0.0],
+        };
+        let id = document.add(place, &[[200.0, 200.0]], 1.0);
+        let mut editor = Editor::new(document);
+        editor.select(Some(id));
+        let before = editor.selected().unwrap().points.clone();
+        editor.right_click([200.0, 200.0], 1.0);
+        editor.double_click([200.0, 200.0], 1.0);
+        editor.reverse_selected();
+        assert_eq!(editor.selected().unwrap().points, before);
+    }
+
+    fn place(editor: &mut Editor, style: Style, p: Point) -> ObjectId {
+        editor.set_tool(Tool::Place(style));
+        assert!(editor.press(p, 1.0));
+        editor.release(1.0);
+        editor.set_tool(Tool::Select);
+        editor.selected().expect("a new place is selected").id
+    }
+
+    fn named(editor: &mut Editor, style: Style, p: Point, name: &str) -> ObjectId {
+        let id = place(editor, style, p);
+        rename(editor, name);
+        editor.finish_change();
+        id
+    }
+
+    fn rename(editor: &mut Editor, new: &str) {
+        let mut shape = editor.selected().unwrap().shape.clone();
+        match &mut shape {
+            Shape::Place { name, .. } => *name = new.to_owned(),
+            Shape::Label { text, .. } => *text = new.to_owned(),
+            _ => panic!("not something with a name"),
+        }
+        editor.set_shape(shape);
+    }
+
+    /// The middle of the first letter of an object.
+    fn letter(editor: &Editor, id: ObjectId) -> Point {
+        let corners = editor.document().get(id).unwrap().lettering()[0].corners();
+        std::array::from_fn(|k| corners.iter().map(|c| c[k]).sum::<f32>() / 4.0)
+    }
+
+    fn label(editor: &mut Editor, from: Point, to: Point) -> ObjectId {
+        draw(editor, Kind::Label, &[from, to])
+    }
+
+    #[test]
+    fn places_are_added_where_released() {
+        let mut editor = Editor::default();
+        for style in [Style::City, Style::Town, Style::Castle] {
+            editor.set_tool(Tool::Place(style));
+            editor.press([100.0, 100.0], 1.0);
+            editor.release(1.0);
+            let object = editor.selected().unwrap().clone();
+            assert!(matches!(object.shape, Shape::Place { style: s, .. } if s == style));
+            assert_eq!(object.map_points(), [[100.0, 100.0]]);
+            assert!(editor.take_naming() && !editor.take_naming());
+
+            editor.press([100.0, 100.0], 1.0);
+            editor.drag([150.0, 120.0], 1.0);
+            editor.drag([300.0, 200.0], 1.0);
+            editor.release(1.0);
+            assert_eq!(editor.selected().unwrap().anchor, [300.0, 200.0]);
+        }
+        assert_eq!(kinds(&editor).len(), 6);
+        editor.undo();
+        assert_eq!(kinds(&editor).len(), 5);
+    }
+
+    #[test]
+    fn placing_can_be_cancelled() {
+        let mut editor = Editor::default();
+        editor.set_tool(Tool::Place(Style::City));
+        editor.press([100.0, 100.0], 1.0);
+        editor.cancel();
+        editor.drag([120.0, 100.0], 1.0);
+        editor.release(1.0);
+        assert!(kinds(&editor).is_empty() && !editor.document().is_unsaved());
+        assert!(!editor.is_naming());
+    }
+
+    #[test]
+    fn labels_are_drawn_from_left_to_right() {
+        let mut editor = Editor::default();
+        for (from, to) in [
+            ([100.0, 50.0], [500.0, 90.0]),
+            ([500.0, 90.0], [100.0, 50.0]),
+        ] {
+            label(&mut editor, from, to);
+            assert!(editor.take_naming());
+            let points = editor.selected().unwrap().map_points();
+            assert_eq!((points[0], points[1]), ([100.0, 50.0], [500.0, 90.0]));
+        }
+        // Too short a drag adds nothing.
+        editor.set_tool(Tool::Draw(Kind::Label));
+        stroke(&mut editor, &[[0.0, 0.0], [5.0, 0.0]]);
+        assert!(kinds(&editor).len() == 2 && !editor.is_naming());
+    }
+
+    #[test]
+    fn labels_start_at_a_similar_size_on_screen() {
+        for (scale, expected) in [
+            (0.1, 160.0),
+            (0.5, 72.0),
+            (1.0, 36.0),
+            (2.0, 18.0),
+            (8.0, 16.0),
+        ] {
+            let mut editor = Editor::default();
+            editor.set_tool(Tool::Draw(Kind::Label));
+            editor.press([0.0, 0.0], scale);
+            editor.drag([100.0, 0.0], scale);
+            editor.drag([300.0, 0.0], scale);
+            editor.release(scale);
+            let Shape::Label { size, .. } = editor.selected().unwrap().shape else {
+                panic!("not a label")
+            };
+            assert_eq!(size, expected);
+        }
+    }
+
+    #[test]
+    fn text_and_symbols_are_in_front() {
+        let mut editor = Editor::default();
+        let label = label(&mut editor, [150.0, 450.0], [450.0, 450.0]);
+        let town = named(&mut editor, Style::Town, [200.0, 300.0], "Ashford");
+        // Lower, so in front of the next one.
+        let low = place(&mut editor, Style::Castle, [300.0, 220.0]);
+        let high = place(&mut editor, Style::Castle, [300.0, 200.0]);
+        let forest = draw(&mut editor, Kind::Forest, &SQUARE);
+        draw(&mut editor, Kind::Land, &SQUARE);
+        for (p, expected) in [
+            ([200.0, 290.0], town),
+            (letter(&editor, town), town),
+            (letter(&editor, label), label),
+            ([300.0, 190.0], low),
+            ([300.0, 150.0], high),
+            ([400.0, 350.0], forest),
+        ] {
+            editor.select(None);
+            editor.click(p, 1.0);
+            assert_eq!(editor.selected().unwrap().id, expected, "{p:?}");
+        }
+
+        // A label in front of a symbol.
+        editor.select(Some(label));
+        let over = label_at(&mut editor, [300.0, 200.0]);
+        editor.select(None);
+        editor.click(letter(&editor, over), 1.0);
+        assert_eq!(editor.selected().unwrap().id, over);
+    }
+
+    fn label_at(editor: &mut Editor, p: Point) -> ObjectId {
+        label(editor, [p[0] - 20.0, p[1]], [p[0] + 20.0, p[1]])
+    }
+
+    #[test]
+    fn blank_labels_are_selected_by_their_line() {
+        let mut editor = Editor::default();
+        for text in ["", "  "] {
+            let id = label(&mut editor, [100.0, 100.0], [500.0, 100.0]);
+            rename(&mut editor, text);
+            editor.select(None);
+            editor.click([150.0, 103.0], 1.0);
+            assert_eq!(editor.selected().unwrap().id, id);
+            editor.delete_selected();
+        }
+        // With text, only the letters count.
+        label(&mut editor, [100.0, 100.0], [500.0, 100.0]);
+        editor.select(None);
+        editor.click([110.0, 100.0], 1.0);
+        assert!(editor.selected().is_none());
+    }
+
+    #[test]
+    fn names_move_separately() {
+        let mut editor = Editor::default();
+        let id = named(&mut editor, Style::Town, [200.0, 300.0], "Ashford");
+        let start = |editor: &Editor| editor.document().get(id).unwrap().lettering()[0].origin;
+        let before = start(&editor);
+        let p = letter(&editor, id);
+        assert!(editor.press(p, 1.0));
+        for k in 1..=10 {
+            editor.drag([p[0] - 10.0 * k as f32, p[1] + 5.0 * k as f32], 1.0);
+        }
+        editor.release(1.0);
+        let moved = start(&editor);
+        assert!(distance(moved, [before[0] - 100.0, before[1] + 50.0]) < 0.1);
+        assert_eq!(editor.selected().unwrap().anchor, [200.0, 300.0]);
+        editor.undo();
+        assert_eq!(start(&editor), before);
+        editor.redo();
+
+        // The symbol takes the name with it.
+        assert!(editor.press([200.0, 290.0], 1.0));
+        editor.drag([260.0, 290.0], 1.0);
+        editor.release(1.0);
+        assert_eq!(editor.selected().unwrap().anchor, [260.0, 300.0]);
+        assert!(distance(start(&editor), [moved[0] + 60.0, moved[1]]) < 0.1);
+    }
+
+    #[test]
+    fn labels_can_be_moved_and_reshaped() {
+        let mut editor = Editor::default();
+        let id = label(&mut editor, [100.0, 100.0], [500.0, 100.0]);
+        let points = |editor: &Editor| editor.selected().unwrap().map_points();
+        // Two points must remain.
+        editor.right_click([100.0, 100.0], 1.0);
+        assert_eq!(points(&editor).len(), 2);
+
+        editor.double_click([300.0, 100.0], 1.0);
+        assert_eq!(points(&editor).len(), 3);
+        editor.press([300.0, 100.0], 1.0);
+        editor.drag([300.0, 60.0], 1.0);
+        editor.release(1.0);
+        assert_eq!(points(&editor)[1], [300.0, 60.0]);
+        assert!(letter(&editor, id)[1] < 80.0, "the letters follow");
+        editor.undo();
+        assert_eq!(points(&editor)[1], [300.0, 100.0]);
+        editor.right_click([300.0, 100.0], 1.0);
+        assert_eq!(points(&editor).len(), 2);
+
+        let p = letter(&editor, id);
+        assert!(editor.press(p, 1.0));
+        editor.drag([p[0], p[1] + 70.0], 1.0);
+        editor.release(1.0);
+        assert!(points(&editor).iter().all(|p| (p[1] - 170.0).abs() < 0.1));
+
+        editor.reverse_selected();
+        assert!(editor.selected().unwrap().lettering()[0].direction[0] < -0.9);
+    }
+
+    #[test]
+    fn text_changes_are_one_step() {
+        let mut editor = Editor::default();
+        place(&mut editor, Style::Town, [200.0, 300.0]);
+        label(&mut editor, [100.0, 100.0], [500.0, 100.0]);
+        for object in editor.document().objects().to_vec() {
+            editor.select(Some(object.id));
+            for text in ["A", "As", "Ash"] {
+                rename(&mut editor, text);
+            }
+            editor.finish_change();
+            let changed = editor.selected().unwrap().clone();
+            assert_eq!(changed.lettering().len(), 3);
+            editor.undo();
+            assert_eq!(editor.selected(), Some(&object));
+            editor.redo();
+            assert_eq!(editor.selected(), Some(&changed));
+        }
+    }
+
+    #[test]
+    fn size_and_spacing_changes_are_one_step() {
+        let mut editor = Editor::default();
+        label(&mut editor, [100.0, 100.0], [500.0, 100.0]);
+        let before = editor.selected().unwrap().shape.clone();
+        for k in 0..10 {
+            let mut shape = editor.selected().unwrap().shape.clone();
+            if let Shape::Label { size, tracking, .. } = &mut shape {
+                (*size, *tracking) = (50.0 + k as f32, k as f32);
+            }
+            editor.set_shape(shape);
+        }
+        editor.finish_change();
+        assert_ne!(editor.selected().unwrap().shape, before);
+        editor.undo();
+        assert_eq!(editor.selected().unwrap().shape, before);
+    }
+
+    #[test]
+    fn changing_style_keeps_everything_else() {
+        let mut editor = Editor::default();
+        let id = named(&mut editor, Style::Town, [200.0, 300.0], "Ashford");
+        editor.set_notes("Old".to_owned());
+        editor.finish_change();
+        let before = editor.selected().unwrap().clone();
+        editor.set_style(Style::City);
+        let after = editor.selected().unwrap().clone();
+        let Shape::Place {
+            style,
+            name,
+            name_offset,
+        } = &after.shape
+        else {
+            panic!("not a place")
+        };
+        assert_eq!((*style, name.as_str()), (Style::City, "Ashford"));
+        assert_eq!(*name_offset, Style::City.default_name_offset());
+        assert_eq!((after.id, after.notes.as_str()), (id, "Old"));
+        assert_eq!(after.anchor, before.anchor);
+        editor.undo();
+        assert_eq!(editor.selected(), Some(&before));
+
+        // A name that was moved stays.
+        let p = letter(&editor, id);
+        editor.press(p, 1.0);
+        editor.drag([p[0], p[1] + 80.0], 1.0);
+        editor.release(1.0);
+        let moved = editor.selected().unwrap().lettering()[0].origin;
+        editor.set_style(Style::Marker);
+        assert_eq!(editor.selected().unwrap().lettering()[0].origin, moved);
     }
 
     #[test]

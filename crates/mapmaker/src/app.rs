@@ -8,21 +8,24 @@ use crate::gpu::{GpuMap, GpuMeshes, MapPainter};
 use crate::mesh::MapMesh;
 use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 use eframe::{egui, egui_wgpu, wgpu};
-use map_core::document::{Document, Kind};
-use map_core::editor::{Editor, Tool};
+use map_core::document::{Document, Kind, Shape, Style};
+use map_core::editor::{Editor, LABEL_SIZES, Tool};
 use map_core::file;
 use map_core::view::View;
-use std::borrow::Cow;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
-const TOOLS: [(Tool, &str, Key); 5] = [
+const TOOLS: [(Tool, &str, Key); 9] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Draw(Kind::Land), "Land", Key::A),
     (Tool::Draw(Kind::Lake), "Lake", Key::L),
     (Tool::Draw(Kind::River), "River", Key::R),
     (Tool::Draw(Kind::Forest), "Forest", Key::F),
+    (Tool::Place(Style::City), "City", Key::C),
+    (Tool::Place(Style::Town), "Town", Key::T),
+    (Tool::Place(Style::Castle), "Point of Interest", Key::P),
+    (Tool::Draw(Kind::Label), "Label", Key::N),
 ];
 
 #[derive(Clone, Copy)]
@@ -69,7 +72,6 @@ fn keyboard_commands(ctx: &egui::Context) -> Vec<Command> {
 
 pub struct App {
     pub canvas: Canvas,
-    font: Cow<'static, [u8]>,
     mesh: MapMesh,
     meshes: GpuMeshes,
     map: Arc<GpuMap>,
@@ -86,7 +88,6 @@ pub struct App {
 impl App {
     pub fn new(
         render_state: egui_wgpu::RenderState,
-        font: Cow<'static, [u8]>,
         document: Document,
         check: Option<Check>,
     ) -> Self {
@@ -97,7 +98,6 @@ impl App {
         let painter = Arc::new(MapPainter::new(device, render_state.target_format));
         let mut app = Self {
             canvas: Canvas::new(Editor::new(document)),
-            font,
             mesh,
             meshes,
             map,
@@ -116,12 +116,9 @@ impl App {
 
     /// Prepares the map's current state for drawing.
     fn update_map(&mut self) {
-        let Some(face) = crate::font::face(&self.font) else {
-            return;
-        };
         let objects = self.canvas.editor.document().objects();
         let count = self.mesh.parts.len();
-        let changed = self.mesh.update(objects, &face);
+        let changed = self.mesh.update(objects);
         if !changed.is_empty() || count != self.mesh.parts.len() {
             self.map = self.meshes.update(&self.render_state.device, &self.mesh);
         }
@@ -333,23 +330,102 @@ impl App {
     }
 }
 
+/// A line of text. Selects all of it and starts typing if `start` is set.
+fn text_field(ui: &mut egui::Ui, text: &mut String, id: egui::Id, start: bool) -> egui::Response {
+    if start {
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        );
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), id);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    let field = egui::TextEdit::singleline(text).id(id);
+    ui.add(field.desired_width(f32::INFINITY))
+}
+
+/// Fields for a label or place.
+fn shape_fields(ui: &mut egui::Ui, editor: &mut Editor, start: bool) {
+    let Some(object) = editor.selected().cloned() else {
+        return;
+    };
+    let id = egui::Id::unique(("text", object.id.0));
+    let mut shape = object.shape.clone();
+    let mut finished = false;
+    match &mut shape {
+        Shape::Place { style, name, .. } => {
+            ui.add_space(6.0);
+            ui.label("Name");
+            finished |= text_field(ui, name, id, start).lost_focus();
+            ui.add_space(6.0);
+            ui.label("Symbol");
+            let mut chosen = *style;
+            egui::ComboBox::from_id_salt("symbol")
+                .selected_text(chosen.name())
+                .show_ui(ui, |ui| {
+                    for style in Style::ALL {
+                        ui.selectable_value(&mut chosen, style, style.name());
+                    }
+                });
+            if chosen != *style {
+                editor.set_style(chosen);
+                return;
+            }
+        }
+        Shape::Label {
+            text,
+            size,
+            tracking,
+        } => {
+            ui.add_space(6.0);
+            ui.label("Text");
+            finished |= text_field(ui, text, id, start).lost_focus();
+            for (name, value, range) in [
+                ("Size", size, LABEL_SIZES),
+                ("Letter spacing", tracking, 0.0..=80.0),
+            ] {
+                ui.add_space(6.0);
+                ui.label(name);
+                let slider = egui::Slider::new(value, range)
+                    .clamping(egui::SliderClamping::Edits)
+                    .max_decimals(0);
+                let response = ui.add(slider);
+                finished |= response.drag_stopped() || response.lost_focus();
+            }
+        }
+        _ => return,
+    }
+    if shape != object.shape {
+        editor.set_shape(shape);
+    }
+    if finished {
+        editor.finish_change();
+    }
+}
+
 /// Shows the selected object's details.
 fn object_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     ui.add_space(6.0);
+    let start = editor.take_naming();
     let Some(object) = editor.selected().cloned() else {
         ui.weak("Nothing is selected.");
         return;
     };
     ui.heading(object.kind().name());
     ui.weak(format!("ID {}", object.id.0));
-    if object.kind() == Kind::River
-        && ui
-            .button("Reverse")
-            .on_hover_text("Swap source and mouth")
-            .clicked()
+    let reverse = match object.kind() {
+        Kind::River => Some("Swap source and mouth"),
+        Kind::Label => Some("Write in the other direction"),
+        _ => None,
+    };
+    if let Some(hint) = reverse
+        && ui.button("Reverse").on_hover_text(hint).clicked()
     {
         editor.reverse_selected();
     }
+    shape_fields(ui, editor, start);
     ui.add_space(6.0);
     ui.label("Notes");
     let mut notes = object.notes.clone();
@@ -362,7 +438,7 @@ fn object_panel(ui: &mut egui::Ui, editor: &mut Editor) {
         editor.set_notes(notes);
     }
     if response.lost_focus() {
-        editor.finish_notes();
+        editor.finish_change();
     }
 }
 
@@ -518,6 +594,105 @@ mod tests {
             commands(&ctx, Key::F, Modifiers::NONE)[..],
             [Command::Tool(Tool::Draw(Kind::Forest))]
         ));
+    }
+
+    /// Runs a frame as the window would, and returns the commands given.
+    fn panel_frame(ctx: &egui::Context, editor: &mut Editor, input: egui::RawInput) -> usize {
+        let mut count = 0;
+        let mut output = ctx.run_ui(input, |ui| {
+            count += keyboard_commands(ui.ctx()).len();
+            object_panel(ui, editor);
+        });
+        output.textures_delta.clear();
+        count
+    }
+
+    #[test]
+    fn new_objects_are_named_at_once() {
+        for tool in [Tool::Place(Style::Town), Tool::Draw(Kind::Label)] {
+            let ctx = egui::Context::default();
+            let mut editor = Editor::default();
+            editor.set_tool(tool);
+            editor.press([100.0, 100.0], 1.0);
+            editor.drag([500.0, 100.0], 1.0);
+            editor.release(1.0);
+            let new = editor.selected().unwrap().clone();
+            panel_frame(&ctx, &mut editor, Default::default());
+            for (key, letter) in [(Key::C, "C"), (Key::F, "f"), (Key::Delete, "")] {
+                let mut input = press(key, Modifiers::NONE);
+                if !letter.is_empty() {
+                    input.events.push(egui::Event::Text(letter.to_owned()));
+                }
+                assert_eq!(panel_frame(&ctx, &mut editor, input), 0);
+            }
+            let text = |editor: &Editor| match &editor.selected().unwrap().shape {
+                Shape::Place { name, .. } => name.clone(),
+                Shape::Label { text, .. } => text.clone(),
+                _ => panic!("not something with a name"),
+            };
+            assert_eq!(text(&editor), "Cf");
+            // Enter ends typing, and undo takes back all of it.
+            panel_frame(&ctx, &mut editor, press(Key::Enter, Modifiers::NONE));
+            assert_eq!(
+                panel_frame(&ctx, &mut editor, press(Key::C, Modifiers::NONE)),
+                1
+            );
+            editor.undo();
+            assert_eq!(editor.selected(), Some(&new));
+        }
+    }
+
+    #[test]
+    fn clicking_the_map_only_ends_typing() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::new(Editor::default());
+        canvas.editor.set_tool(Tool::Place(Style::Town));
+        let mut time = 0.0;
+        let mut frame = |canvas: &mut Canvas, events| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, 700.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                keyboard_commands(ui.ctx());
+                egui::Panel::right("object")
+                    .exact_size(230.0)
+                    .show(ui, |ui| object_panel(ui, &mut canvas.editor));
+                egui::CentralPanel::no_frame().show(ui, |ui| canvas.show(ui, |_, _, _| ()));
+            });
+            output.textures_delta.clear();
+        };
+        let mut click = |canvas: &mut Canvas, x: f32| {
+            let pos = egui::pos2(x, 300.0);
+            frame(canvas, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(canvas, vec![event]);
+            }
+            frame(canvas, vec![egui::Event::Text("x".to_owned())]);
+            frame(canvas, vec![]);
+        };
+        let name = |canvas: &Canvas| match &canvas.editor.selected().unwrap().shape {
+            Shape::Place { name, .. } => name.clone(),
+            _ => panic!("not a place"),
+        };
+        // Places and types a name, stops typing, then places another.
+        for (x, count, expected) in [(200.0, 1, "x"), (400.0, 1, "x"), (600.0, 2, "x")] {
+            click(&mut canvas, x);
+            assert_eq!(canvas.editor.document().objects().len(), count, "{x}");
+            assert_eq!(name(&canvas), expected, "{x}");
+        }
     }
 
     #[test]

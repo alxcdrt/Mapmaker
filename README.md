@@ -8,7 +8,7 @@ cargo run --release -p mapmaker
 
 ## Drawing
 
-Choose a tool and drag. Areas close by themselves when you let go.
+Choose a tool, then drag to draw or click to add a place. Areas close by themselves when you let go.
 
 | Tool | Key | Draws |
 |---|---|---|
@@ -17,6 +17,12 @@ Choose a tool and drag. Areas close by themselves when you let go.
 | Lake | L | An outline |
 | River | R | A line from source to mouth |
 | Forest | F | An outline, filled with trees |
+| City | C | A place: click where it is |
+| Town | T | A place: click where it is |
+| Point of Interest | P | A place: click where it is, then choose its symbol in the panel on the right |
+| Label | N | A line that the text follows |
+
+After adding a place or label, type its name. Press Enter or click the map when you are done.
 
 ## Changing objects
 
@@ -30,7 +36,9 @@ With the Select tool, click an object to select it. Then:
 | Remove a point | Right-click the point |
 | Delete it | Delete |
 | Write notes about it | Use the panel on the right |
-| Swap a river's source and mouth | **Reverse** in the panel on the right |
+| Swap a river's source and mouth, or turn a label around | **Reverse** in the panel on the right |
+| Move a place's name | Select the place, then drag its name |
+| Change a name, symbol, text size or letter spacing | Use the panel on the right |
 
 Escape abandons what you are drawing or moving, or else deselects. Undo with Ctrl+Z and redo with Ctrl+Y or Ctrl+Shift+Z.
 
@@ -56,7 +64,6 @@ Maps are saved as `.mapmaker` files. A `*` in the window title means that there 
 |---|---|
 | `--demo` | Start with a ready-made map |
 | `--objects <count>` | Start with a map of many objects |
-| `--font <file>` | Font file for the labels |
 | `--check <folder>` | Navigate and edit for about 20 seconds, then save frame times and images to the folder and close |
 
 Labels use IM Fell English Italic, under the [SIL Open Font License](crates/map-core/assets/OFL.txt).

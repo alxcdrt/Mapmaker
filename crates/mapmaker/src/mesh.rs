@@ -1,5 +1,6 @@
 //! Turns map contents into colored triangles.
 
+use crate::symbols;
 use lyon::math::{Point as LyonPoint, point};
 use lyon::path::Path;
 use lyon::tessellation::{
@@ -14,16 +15,18 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-type Color = [u8; 4];
+pub type Color = [u8; 4];
 
-const INK: Color = [62, 44, 30, 255];
+pub const INK: Color = [62, 44, 30, 255];
 const FAINT_INK: Color = [128, 124, 108, 255];
-const LAND: Color = [236, 220, 182, 255];
+pub const LAND: Color = [236, 220, 182, 255];
 const WATER: Color = [190, 198, 186, 255];
 const LEAVES: Color = [205, 198, 148, 255];
 
 /// Distance from the coast and width of each ripple, outermost first.
 const RIPPLES: [(f32, f32); 3] = [(30.0, 0.8), (19.0, 1.0), (9.5, 1.2)];
+/// Width of the edge around letters, for a font size of 1.
+const LETTER_EDGE: f32 = 0.1;
 /// Largest error of tessellated curves, in map units: below a quarter pixel in
 /// a 4x export at full zoom.
 const TOLERANCE: f32 = 0.01;
@@ -40,7 +43,9 @@ pub enum Layer {
     LakeInk,
     Lake,
     RiverWater,
-    Labels,
+    Places,
+    LetterEdges,
+    Letters,
 }
 
 /// The layer that trees are drawn in front of.
@@ -88,7 +93,7 @@ impl Mesh {
             .extend(buffers.indices.iter().map(|i| base + i));
     }
 
-    fn fill(&mut self, path: &Path, color: Color) {
+    pub fn fill(&mut self, path: &Path, color: Color) {
         let mut buffers = VertexBuffers::new();
         let result = FillTessellator::new().tessellate_path(
             path,
@@ -101,7 +106,7 @@ impl Mesh {
         }
     }
 
-    fn stroke(&mut self, path: &Path, width: f32, color: Color) {
+    pub fn stroke(&mut self, path: &Path, width: f32, color: Color) {
         let mut buffers = VertexBuffers::new();
         let result = StrokeTessellator::new().tessellate_path(
             path,
@@ -130,7 +135,7 @@ pub struct Part {
 }
 
 impl Part {
-    fn new(object: &Arc<Object>, land: Vec<Arc<Part>>, face: &rustybuzz::Face) -> Self {
+    fn new(object: &Arc<Object>, land: Vec<Arc<Part>>) -> Self {
         let mut part = Self {
             object: object.clone(),
             land,
@@ -144,13 +149,19 @@ impl Part {
             Shape::Lake => part.add_lake(),
             Shape::River => part.add_river(),
             Shape::Forest => part.add_forest(),
-            Shape::Label {
-                text,
-                size,
-                tracking,
-            } => part.add_label(face, text, *size, *tracking),
+            Shape::Place { style, .. } => {
+                let at = object.anchor;
+                part.layer(Layer::Places, |mesh, _| symbols::draw(mesh, *style, at));
+            }
+            Shape::Label { .. } => {}
         }
+        part.add_lettering();
         part
+    }
+
+    /// How far down the map the object is.
+    pub fn height(&self) -> f32 {
+        self.object.anchor[1]
     }
 
     /// Adds what `add` draws to a layer.
@@ -243,16 +254,22 @@ impl Part {
             .collect();
     }
 
-    fn add_label(&mut self, face: &rustybuzz::Face, text: &str, size: f32, tracking: f32) {
-        let path = self.object.map_points();
-        // A label with no room is not drawn.
-        if let Ok(glyphs) = label::layout(face, text, &path, size, tracking) {
-            self.layer(Layer::Labels, |mesh, _| {
-                for glyph in glyphs {
-                    mesh.fill(&glyph_path(&label::outline(face, &glyph)), INK);
-                }
-            });
-        }
+    fn add_lettering(&mut self) {
+        let glyphs = self.object.lettering();
+        let paths: Vec<(Path, f32)> = glyphs
+            .iter()
+            .map(|glyph| (glyph_path(&label::outline(glyph)), glyph.size))
+            .collect();
+        self.layer(Layer::LetterEdges, |mesh, _| {
+            for (path, size) in &paths {
+                mesh.stroke(path, size * LETTER_EDGE * 2.0, LAND);
+            }
+        });
+        self.layer(Layer::Letters, |mesh, _| {
+            for (path, _) in &paths {
+                mesh.fill(path, INK);
+            }
+        });
     }
 }
 
@@ -265,7 +282,7 @@ pub struct MapMesh {
 
 impl MapMesh {
     /// Brings the triangles up to date, and returns which objects changed.
-    pub fn update(&mut self, objects: &[Arc<Object>], face: &rustybuzz::Face) -> Vec<ObjectId> {
+    pub fn update(&mut self, objects: &[Arc<Object>]) -> Vec<ObjectId> {
         let old: HashMap<ObjectId, Arc<Part>> =
             self.parts.drain(..).map(|p| (p.object.id, p)).collect();
         let mut changed: Vec<ObjectId> = Vec::new();
@@ -278,7 +295,7 @@ impl MapMesh {
                 return part.clone();
             }
             changed.push(object.id);
-            Arc::new(Part::new(object, land, face))
+            Arc::new(Part::new(object, land))
         };
         let land: Vec<_> = objects
             .iter()
@@ -328,7 +345,7 @@ fn overlap(a: [Point; 2], b: [Point; 2]) -> bool {
     (0..2).all(|k| a[0][k] <= b[1][k] && b[0][k] <= a[1][k])
 }
 
-fn polygon(points: &[Point]) -> Path {
+pub fn polygon(points: &[Point]) -> Path {
     let mut builder = Path::builder();
     builder.begin(point(points[0][0], points[0][1]));
     for p in &points[1..] {
@@ -421,11 +438,10 @@ mod tests {
 
     #[test]
     fn only_changed_objects_are_rebuilt() {
-        let face = rustybuzz::Face::from_slice(map_core::label::FONT, 0).unwrap();
         let mut map = Document::demo();
         let mut mesh = MapMesh::default();
-        assert_eq!(mesh.update(map.objects(), &face).len(), map.objects().len());
-        assert!(mesh.update(map.objects(), &face).is_empty());
+        assert_eq!(mesh.update(map.objects()).len(), map.objects().len());
+        assert!(mesh.update(map.objects()).is_empty());
 
         let id_of =
             |map: &Document, kind| map.objects().iter().find(|o| o.kind() == kind).unwrap().id;
@@ -433,7 +449,7 @@ mod tests {
             let mut object = map.get(id_of(&map, kind)).unwrap().as_ref().clone();
             edit(&mut object);
             map.replace(object);
-            mesh.update(map.objects(), &face)
+            mesh.update(map.objects())
         };
         let shift = |o: &mut Object| o.points[0][0] += 5.0;
         let forest = change(Kind::Forest, shift);

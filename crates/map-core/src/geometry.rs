@@ -265,6 +265,27 @@ pub fn wobble(
         .collect()
 }
 
+/// Makes the straight lines of a small drawing slightly irregular, adding points
+/// about every `step`. The result stays within `strength` of the original.
+pub fn wobble_small(points: &[Point], closed: bool, step: f32, strength: f32) -> Vec<Point> {
+    let n = points.len();
+    let mut result = Vec::new();
+    let mut add = |p: Point| {
+        let q = p.map(|v| v / (step * 2.0));
+        let shift: Point = std::array::from_fn(|k| noise_at(q, 71 + k as u64) * strength * 0.7);
+        result.push([p[0] + shift[0], p[1] + shift[1]]);
+    };
+    for i in 0..if closed { n } else { n - 1 } {
+        let (a, b) = (points[i], points[(i + 1) % n]);
+        let count = (distance(a, b) / step).ceil().max(1.0) as usize;
+        (0..count).for_each(|k| add(lerp(a, b, k as f32 / count as f32)));
+    }
+    if !closed {
+        add(points[n - 1]);
+    }
+    result
+}
+
 /// Widths for a river of `count` points a unit apart, from source to mouth.
 pub fn river_widths(count: usize) -> Vec<f32> {
     const SOURCE: f32 = 2.0;

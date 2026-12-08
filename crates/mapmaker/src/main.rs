@@ -3,23 +3,21 @@ mod canvas;
 mod check;
 mod export;
 mod files;
-mod font;
 mod gpu;
 mod mesh;
+mod symbols;
 
 use eframe::{egui, wgpu};
 use map_core::document::Document;
 use std::error::Error;
 use std::path::PathBuf;
 
-const USAGE: &str =
-    "Usage: mapmaker [--demo] [--objects <count>] [--font <file>] [--check <folder>]";
+const USAGE: &str = "Usage: mapmaker [--demo] [--objects <count>] [--check <folder>]";
 
 #[derive(Default)]
 struct Options {
     demo: bool,
     objects: Option<usize>,
-    font: Option<PathBuf>,
     check: Option<PathBuf>,
 }
 
@@ -33,7 +31,6 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
         let value = args.next().ok_or(USAGE)?;
         match name.as_str() {
             "--objects" => options.objects = Some(value.parse().map_err(|_| USAGE)?),
-            "--font" => options.font = Some(value.into()),
             "--check" => options.check = Some(value.into()),
             _ => return Err(USAGE.into()),
         }
@@ -55,8 +52,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         None if options.demo || options.check.is_some() => Document::demo(),
         None => Document::default(),
     };
-    let font = font::load(options.font.as_deref())?;
-    font::face(&font).ok_or("The font cannot be read")?;
 
     let mut native = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -84,7 +79,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .clone()
                 .ok_or("No GPU is available")?;
             let check = options.check.map(check::Check::new);
-            Ok(Box::new(app::App::new(state, font, document, check)))
+            Ok(Box::new(app::App::new(state, document, check)))
         }),
     )?;
     Ok(())

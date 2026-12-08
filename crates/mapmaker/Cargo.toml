@@ -11,4 +11,3 @@ map-core = { path = "../map-core" }
 png = "0.18.1"
 pollster = "1.0.3"
 rfd = "0.18.0"
-rustybuzz = "0.20.1"

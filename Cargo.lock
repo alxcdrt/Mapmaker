@@ -1864,7 +1864,6 @@ dependencies = [
  "png",
  "pollster",
  "rfd",
- "rustybuzz",
 ]
 
 [[package]]

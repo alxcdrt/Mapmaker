@@ -6,6 +6,7 @@ use map_core::document::MAP_SIZE;
 use map_core::editor::{Editor, Tool};
 use map_core::view::View;
 
+const FAINT: Color32 = Color32::from_rgb(150, 125, 100);
 const HIGHLIGHT: Color32 = Color32::from_rgb(190, 60, 30);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -13,6 +14,8 @@ enum Drag {
     None,
     Pan,
     Edit,
+    /// A press that only left a text field.
+    Ignored,
 }
 
 pub struct Canvas {
@@ -21,6 +24,8 @@ pub struct Canvas {
     /// Size on screen.
     pub pixels: [u32; 2],
     drag: Drag,
+    /// Whether something was being typed at the end of the last frame.
+    typing: bool,
 }
 
 impl Canvas {
@@ -30,6 +35,7 @@ impl Canvas {
             view: None,
             pixels: [1, 1],
             drag: Drag::None,
+            typing: false,
         }
     }
 
@@ -74,9 +80,31 @@ impl Canvas {
             let space = i.key_down(egui::Key::Space);
             (i.pointer.press_origin(), i.pointer.interact_pos(), space)
         });
+        let (pressed, released) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
+        let pressed = pressed && response.is_pointer_button_down_on();
+        if pressed || response.clicked() {
+            ui.ctx().memory_mut(|m| m.stop_text_input());
+        }
         let space = space && !ui.ctx().egui_wants_keyboard_input();
 
-        if response.drag_started_by(PointerButton::Middle) {
+        // Places are added by a click, so they start when the button goes down.
+        // A press and release within one frame is only seen as a click.
+        let placing = matches!(self.editor.tool(), Tool::Place(_)) && !space;
+        if placing
+            && (pressed || response.clicked())
+            && self.drag == Drag::None
+            && let Some(position) = origin.or(position)
+        {
+            // Clicking the map after typing a name should not add another place.
+            self.drag = Drag::Ignored;
+            if !self.typing && self.editor.press(to_map(&view, position), scale) {
+                self.drag = Drag::Edit;
+            }
+        }
+        if self.drag != Drag::None {
+            // Already decided.
+        } else if response.drag_started_by(PointerButton::Middle) {
             self.drag = Drag::Pan;
         } else if response.drag_started_by(PointerButton::Primary)
             && let Some(origin) = origin
@@ -94,8 +122,12 @@ impl Canvas {
                 _ => {}
             }
         }
-        if response.drag_stopped() {
+        if response.drag_stopped() || released {
             if self.drag == Drag::Edit {
+                // The second click of a double click adds nothing.
+                if placing && response.double_clicked() && self.editor.is_busy() {
+                    self.editor.cancel();
+                }
                 self.editor.release(scale);
             }
             self.drag = Drag::None;
@@ -113,9 +145,14 @@ impl Canvas {
             }
         }
         self.view = Some(view);
+        if self.editor.is_naming() {
+            // The panel gives its text field the focus.
+            ui.ctx().request_repaint();
+        }
+        self.typing = ui.ctx().text_edit_focused();
         let cursor = match self.editor.tool() {
             _ if space || self.drag == Drag::Pan => egui::CursorIcon::Grab,
-            Tool::Draw(_) => egui::CursorIcon::Crosshair,
+            Tool::Draw(_) | Tool::Place(_) => egui::CursorIcon::Crosshair,
             Tool::Select => egui::CursorIcon::Default,
         };
         response.on_hover_cursor(cursor);
@@ -131,24 +168,51 @@ impl Canvas {
             let offset = egui::vec2(p[0] - view.center[0], p[1] - view.center[1]);
             rect.center() + offset * (view.scale / ratio)
         };
+        let selected = self.editor.selected();
+        for object in self.editor.document().objects() {
+            if object.is_blank_label() && selected.is_none_or(|s| s.id != object.id) {
+                let line = object
+                    .line()
+                    .into_iter()
+                    .step_by(2)
+                    .map(to_screen)
+                    .collect();
+                painter.line(line, Stroke::new(1.5, FAINT));
+            }
+        }
+        let stroke = Stroke::new(1.5, HIGHLIGHT);
         if let Some(points) = self.editor.drawing() {
             let line = points.iter().map(|&p| to_screen(p)).collect();
             painter.line(line, Stroke::new(2.0, HIGHLIGHT));
-        } else if let Some(object) = self.editor.selected() {
+        } else if let Some(object) = selected
+            && let Some(symbol) = object.symbol_box()
+        {
+            let mut boxes = vec![Rect::from_points(&symbol.map(to_screen))];
+            let letters = object.lettering();
+            if !letters.is_empty() {
+                let corners: Vec<Pos2> = letters
+                    .iter()
+                    .flat_map(|g| g.corners().map(to_screen))
+                    .collect();
+                boxes.push(Rect::from_points(&corners));
+            }
+            for shape in boxes {
+                painter.rect_stroke(shape.expand(2.0), 3.0, stroke, egui::StrokeKind::Outside);
+            }
+        } else if let Some(object) = selected {
             let line = object
                 .line()
                 .into_iter()
                 .step_by(2)
                 .map(to_screen)
                 .collect();
-            let stroke = Stroke::new(1.5, HIGHLIGHT);
             painter.add(if object.kind().is_area() {
                 egui::Shape::closed_line(line, stroke)
             } else {
                 egui::Shape::line(line, stroke)
             });
             for (i, p) in object.map_points().into_iter().enumerate() {
-                // A river's source stands out.
+                // A river's source or a label's start stands out.
                 let source = i == 0 && !object.kind().is_area();
                 let fill = if source { HIGHLIGHT } else { Color32::WHITE };
                 painter.circle(to_screen(p), 4.5, fill, stroke);
@@ -300,7 +364,7 @@ mod tests {
     #[test]
     fn the_mouse_selects_and_moves() {
         let mut screen = Screen::new(Document::demo());
-        screen.click(pos2(680.0, 400.0), PointerButton::Primary);
+        screen.click(pos2(680.0, 440.0), PointerButton::Primary);
         let object = screen
             .canvas
             .editor
@@ -310,7 +374,7 @@ mod tests {
         assert_eq!(object.kind(), Kind::Forest);
         screen.drag(
             PointerButton::Primary,
-            &[pos2(680.0, 400.0), pos2(720.0, 400.0)],
+            &[pos2(680.0, 440.0), pos2(720.0, 440.0)],
         );
         let moved = screen.canvas.editor.selected().unwrap();
         assert!((moved.anchor[0] - object.anchor[0] - 80.0).abs() < 2.0);
@@ -328,6 +392,84 @@ mod tests {
         // Clicking the sea deselects.
         screen.click(pos2(20.0, 20.0), PointerButton::Primary);
         assert!(screen.canvas.editor.selected().is_none());
+    }
+
+    fn anchors(screen: &Screen) -> Vec<Point> {
+        let objects = screen.canvas.editor.document().objects();
+        objects.iter().map(|o| o.anchor).collect()
+    }
+
+    #[test]
+    fn the_mouse_places() {
+        let mut screen = Screen::new(Document::default());
+        screen
+            .canvas
+            .editor
+            .set_tool(Tool::Place(map_core::document::Style::City));
+        screen.click(pos2(300.0, 200.0), PointerButton::Primary);
+        assert_eq!(anchors(&screen), [[600.0, 400.0]]);
+        assert!(screen.canvas.editor.is_naming());
+
+        // With movement, where the button is released.
+        let path = [pos2(400.0, 300.0), pos2(500.0, 350.0)];
+        screen.drag(PointerButton::Primary, &path);
+        assert_eq!(anchors(&screen)[1..], [[1000.0, 700.0]]);
+        assert_eq!(screen.center(), [1000.0, 700.0]);
+
+        // Held down for a while.
+        screen.button(pos2(100.0, 100.0), PointerButton::Primary, true);
+        for _ in 0..120 {
+            screen.frame(vec![]);
+        }
+        screen.button(pos2(100.0, 100.0), PointerButton::Primary, false);
+        assert_eq!(anchors(&screen)[2..], [[200.0, 200.0]]);
+        screen.time += 1.0;
+
+        // Within one frame.
+        let pos = pos2(150.0, 150.0);
+        let event = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        screen.frame(vec![Event::PointerMoved(pos)]);
+        screen.frame(vec![event(true), event(false)]);
+        assert_eq!(anchors(&screen)[3..], [[300.0, 300.0]]);
+        screen.time += 1.0;
+
+        // A double click adds one place.
+        for _ in 0..2 {
+            screen.button(pos2(700.0, 600.0), PointerButton::Primary, true);
+            screen.button(pos2(700.0, 600.0), PointerButton::Primary, false);
+        }
+        assert_eq!(anchors(&screen)[4..], [[1400.0, 1200.0]]);
+        screen.time += 1.0;
+
+        // Escape, without any movement.
+        screen.button(pos2(800.0, 100.0), PointerButton::Primary, true);
+        screen.canvas.editor.cancel();
+        screen.button(pos2(800.0, 100.0), PointerButton::Primary, false);
+        screen.time += 1.0;
+        // Panning.
+        screen.drag(PointerButton::Middle, &path);
+        screen.space(true);
+        screen.click(pos2(300.0, 300.0), PointerButton::Primary);
+        screen.drag(PointerButton::Primary, &path);
+        screen.space(false);
+        assert_eq!(anchors(&screen).len(), 5);
+        assert!(!screen.canvas.editor.is_busy());
+    }
+
+    #[test]
+    fn the_mouse_draws_labels() {
+        let mut screen = Screen::new(Document::default());
+        screen.canvas.editor.set_tool(Tool::Draw(Kind::Label));
+        let path = [pos2(300.0, 200.0), pos2(600.0, 200.0)];
+        screen.drag(PointerButton::Primary, &path);
+        let label = screen.canvas.editor.selected().expect("a label was drawn");
+        assert_eq!(label.kind(), Kind::Label);
+        assert!(!label.lettering().is_empty() && screen.canvas.editor.is_naming());
     }
 
     #[test]
